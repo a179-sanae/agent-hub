@@ -1,0 +1,21 @@
+# Local runtime intermediates & personal drafts
+digests/*
+!digests/.gitkeep
+handoff/drafts/*
+!handoff/drafts/.gitkeep
+
+# Python build, packaging & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

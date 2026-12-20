@@ -1,0 +1,95 @@
+{
+  "version": 2,
+  "updated": "2026-12-18",
+  "note": "跨 agent 会话源权威清单。~ = 用户主目录；verified 记录本机结构/解析实测日期。JSONL ref 使用精确行号，SQLite ref 使用完整 part id。",
+  "agents": {
+    "antigravity": {
+      "label": "Google Antigravity",
+      "data_dir": "~/.gemini/antigravity/brain",
+      "session_pattern": "<brain>/<uuid>/.system_generated/logs/transcript_full.jsonl；早期已清理日志会话兜底读取 ~/.gemini/antigravity/conversation_summaries.db（conversation_summaries 元数据 + conversations_fts 逐 step 正文）",
+      "format": "event-jsonl + sqlite-fts-fallback（元数据补齐 cwd/subagent/title；FTS 事件按 step=N part=fts:<chunk>:<u|a>:<step> 回源）",
+      "event_map": {
+        "USER_INPUT": "user（content）",
+        "PLANNER_RESPONSE": "assistant（thinking + tool_calls，正文在 content）",
+        "GENERIC": "tool_result（content）",
+        "CHECKPOINT": "meta（会话断点）",
+        "conversations_fts": "user/assistant（早期会话按 byte offset 还原 step 正文，不含工具明细）"
+      },
+      "adapter": "agent_hub/adapters/antigravity.py",
+      "verified": "2026-12-18（新版 JSONL + 早期 FTS 兜底 + 子代理识别与 cwd 解析；line/part/step ref 回查通过）"
+    },
+    "pi": {
+      "label": "pi (earendil-works)",
+      "data_dir": "~/.pi/agent/sessions",
+      "session_pattern": "<sessions>/<cwd-slug>/<timestamp>_<uuid>.jsonl",
+      "format": "pi-v3-jsonl（首行 session；后续 id/parentId 树；适配器选择最后活动叶节点主干）",
+      "adapter": "agent_hub/adapters/pi.py",
+      "verified": "2026-09-05（真实会话解析；parentId 主干与 line ref 回查通过）"
+    },
+    "codex": {
+      "label": "OpenAI Codex CLI",
+      "data_dir": "~/.codex/sessions",
+      "session_pattern": "<sessions>/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl[.zst] 与同级 ~/.codex/archived_sessions/rollout-*.jsonl[.zst]",
+      "format": "rollout-jsonl / rollout-jsonl.zst（session_meta.payload.id 为完整会话 UUID；fork 文件另含原 thread UUID；事件按 line=N 回源）",
+      "adapter": "agent_hub/adapters/codex.py",
+      "verified": "2026-12-18（sessions 与 archived_sessions 含 .jsonl.zst 压缩回放透明解析；完整 UUID/thread 与 line ref 回查通过）"
+    },
+    "claude_code": {
+      "label": "Claude Code",
+      "data_dir": "~/.claude/projects",
+      "session_pattern": "<projects>/<cwd-slug>/<uuid>.jsonl；子代理 <projects>/<cwd-slug>/<父 uuid>/subagents/agent-<id>.jsonl（is_subagent）",
+      "format": "event-jsonl（user/assistant content blocks；事件按 line=N 回源）",
+      "adapter": "agent_hub/adapters/claude_code.py",
+      "verified": "2026-09-05（真实会话解析；line ref 回查通过）；2026-11-21 子代理目录"
+    },
+    "zcode": {
+      "label": "ZCode (ZAI)",
+      "data_dir": "~/.zcode/cli",
+      "db": "db/db.sqlite",
+      "tables": ["session", "message", "part", "input_history", "session_input", "model_usage", "turn_usage", "tool_usage"],
+      "session_pattern": "session 表（主会话 + 子代理会话；id 前缀 sess_subagent_agent_ 为子代理）；message/part 与 opencode 同构；tool part: {tool, state:{status,input,output,title}}",
+      "fallback": "<cli>/rollout/model-io-<sess-id>.jsonl（模型 IO 日志，每行=一次模型调用）",
+      "adapter": "agent_hub/adapters/zcode.py",
+      "verified": "2026-09-05（db.sqlite 主+子代理；part ref 回查通过；按天遥测不作会话源）"
+    },
+    "opencode": {
+      "label": "opencode",
+      "data_dir": "~/.local/share/opencode",
+      "db": "opencode.db",
+      "tables": ["session", "message", "part", "event", "todo", "session_share", "session_input"],
+      "format": "sqlite（session/message/part；part.type=text|reasoning|tool；message.data 含 role/modelID/providerID）",
+      "adapter": "agent_hub/adapters/opencode.py",
+      "verified": "2026-09-05（真实 SQLite 会话解析；part ref 回查通过）"
+    },
+    "alma": {
+      "label": "Alma (Electron)",
+      "data_dir": "~/AppData/Roaming/alma",
+      "data_dirs": {
+        "windows": "~/AppData/Roaming/alma",
+        "darwin": "~/Library/Application Support/alma",
+        "linux": "~/.config/alma"
+      },
+      "db": "chat_threads.db",
+      "tables": ["chat_threads", "chat_messages", "workspaces"],
+      "format": "sqlite（chat_threads/chat_messages；message 存 JSON，parts 含 text/reasoning/tool-*；事件按 msg=<id> part=<id> 回源）",
+      "adapter": "agent_hub/adapters/alma.py",
+      "verified": "2026-09-12（真实 SQLite 会话解析；msg/part ref 回查通过）"
+    },
+    "workbuddy": {
+      "label": "WorkBuddy AI / CodeBuddy（腾讯）",
+      "data_dir": "~/.workbuddy-ai/projects",
+      "session_pattern": "<projects>/<cwd-slug>/<uuid>.jsonl（旁文件 <uuid>.meta.json 与 <uuid>.file-rollback.ndjson）",
+      "format": "event-jsonl（message.role + content 块 input_text/output_text；reasoning.rawContent.reasoning_text；function_call/function_call_result；ai-title 为标题；id/parentId 成链，编辑重发产生侧支）",
+      "adapter": "agent_hub/adapters/workbuddy.py",
+      "verified": "2026-09-16（真实会话解析；parentId 主干与 line/id ref 回查通过）"
+    },
+    "dsh": {
+      "label": "DeepSeek Harness",
+      "data_dir": "~/.dsh/sessions",
+      "session_pattern": "<sessions>/<cwd-slug>/<session-id>/session.v4.jsonl.zstd",
+      "format": "dsh-event-v4-zstd（首行 session；后续 user/assistant/tool 事件；line/step 精确回源）",
+      "adapter": "agent_hub/adapters/dsh.py",
+      "verified": "2026-11-09（真实会话解析；line/step ref 回查通过）"
+    }
+  }
+}

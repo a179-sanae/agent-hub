@@ -1,0 +1,659 @@
+"""归一化事件流到安全、可复核的 Markdown digest。"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+from collections import Counter
+from dataclasses import dataclass
+from typing import Iterable
+
+from . import redact
+from .events import Event, ref_text
+
+
+_TICK = chr(96)
+_EXTENSIONS = (
+    "jsonl|json|yaml|yml|toml|md|py|pyi|ts|tsx|js|jsx|txt|log|sh|bat|cmd|ps1|"
+    "sql|html|css|pdf|png|jpg|jpeg|svg|csv|xlsx|docx|h|c|cpp|rs|go|java|rb|php|ini|cfg|ml"
+)
+
+# 无空格路径；带空格路径由 _QUOTED_PATH_RE 或结构化工具参数处理。
+_PATH_RE = re.compile(
+    rf"(?<![\w.():/\-])(?:"
+    rf"[A-Za-z]:(?:[\\/][^\\/\s\"'\x60|<>,;)\[\]]*)+|"
+    rf"/[A-Za-z]/[^\s\"'\x60|<>,;)(\[\]\\]+|"
+    rf"[^\s\"'\x60|<>,;)(\[\]\\]+\.(?:{_EXTENSIONS})(?![A-Za-z0-9_./\\\-])"
+    rf")",
+    re.IGNORECASE,
+)
+_QUOTED_PATH_RE = re.compile(
+    rf"(?P<q>[\"'])(?P<path>(?:[A-Za-z]:[\\/]|/[A-Za-z]/|\.?\.?[\\/])"
+    rf"[^\"'\r\n]+?\.(?:{_EXTENSIONS}))(?P=q)",
+    re.IGNORECASE,
+)
+_FILE_URL_RE = re.compile(r"file://[^\s\"'\x60|<>;,\)\]]+", re.IGNORECASE)
+_KNOWN_BASENAMES = {
+    ".dockerignore",
+    ".editorconfig",
+    ".env",
+    ".gitattributes",
+    ".gitignore",
+    "dockerfile",
+    "gemfile",
+    "makefile",
+    "procfile",
+}
+
+
+def _normalize_path(path: str) -> str:
+    """统一 file URL、盘符与斜杠，仅用于展示和去重。"""
+
+    path = path.strip().strip("\"'")
+    if path.lower().startswith("file://"):
+        path = urllib.parse.unquote(path[7:])
+    path = path.replace("\\", "/")
+    match = re.match(r"^/([A-Za-z]:/.*)$", path)
+    if match:
+        path = match.group(1)
+    path = re.sub(r"/{2,}", "/", path)
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.rstrip(".,;:)\"'/" + _TICK)
+    return re.sub(r"(\.[A-Za-z0-9]{1,10}):\d+(?::\d+)?$", r"\1", path)
+
+
+def _is_plausible_file(path: str) -> bool:
+    if len(path) < 3 or len(path) > 4096:
+        return False
+    base = path.rsplit("/", 1)[-1]
+    if base.lower() in _KNOWN_BASENAMES or base.lower().startswith(".env."):
+        return True
+    if "." not in base:
+        return False
+    extension = base.rsplit(".", 1)[-1].lower()
+    if not re.fullmatch(r"[a-z0-9]{1,10}", extension):
+        return False
+    if re.fullmatch(r"\d{1,4}\.\w{1,10}", base):
+        return False
+    if "%" in base and len(base) < 15:
+        return False
+    return True
+
+
+def _is_junk_path(path: str) -> bool:
+    """过滤 URL、变量、模板片段与工具框架内部落盘文件，保留合法 Windows 盘符冒号。"""
+
+    lowered = path.lower()
+    if path.startswith("#") or lowered.startswith(("http://", "https://", "file://")):
+        return True
+    if "/.system_generated/steps/" in lowered:
+        return True
+    drive = re.match(r"^[A-Za-z]:(/.*)$", path, re.DOTALL)
+    body = drive.group(1) if drive else path
+    if any(char in body for char in "$*{}=<>%、\"（）" + _TICK):
+        return True
+    # 非盘符位置的冒号多半是 URL、时间或模板语法。
+    return ":" in body
+
+
+_INTERPRETER_BINARIES = frozenset(
+    {
+        "python.exe",
+        "python3.exe",
+        "pwsh.exe",
+        "powershell.exe",
+        "cmd.exe",
+        "bash.exe",
+        "node.exe",
+        "git.exe",
+    }
+)
+
+
+def _is_interpreter_binary(path: str) -> bool:
+    base = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in _INTERPRETER_BINARIES
+
+
+@dataclass(frozen=True)
+class FileRef:
+    """一条文件引用及其最强可观察动作。"""
+
+    path: str
+    action: str  # edit | read | mention
+    confidence: str = "medium"  # high | medium | low
+    source_ref: str = ""
+
+
+_FAILED_STATUS = frozenset({"error", "failed"})
+
+_ACTION_RANK = {"edit": 0, "read": 1, "mention": 2}
+_CONFIDENCE_RANK = {"high": 0, "medium": 1, "low": 2}
+_WRITE_TOOL_RE = re.compile(
+    r"(?i)(?:^|[._-])(write|edit|multiedit|multi_edit|apply_patch|patch|str_replace|"
+    r"replace|create_file|save_file|write_file|insert|move|rename)(?:$|[._-])"
+)
+_READ_TOOL_RE = re.compile(
+    r"(?i)(?:^|[._-])(read|cat|grep|rg|glob|ls|list|view|open|find|head|tail|"
+    r"search|show|tree|files|read_file)(?:$|[._-])"
+)
+_SHELL_TOOL_RE = re.compile(r"(?i)(bash|exec|shell|command|terminal|pwsh|powershell)")
+_SHELL_WRITE_RE = re.compile(
+    r"(?i)(?:^|[;&|]\s*|\s)(?:set-content|add-content|out-file|copy-item|move-item|"
+    r"remove-item|new-item|rm|mv|cp|touch|sed\s+-i|git\s+apply)\b|(?<![<=\-])>{1,2}(?![>=])"
+)
+_PATH_KEYS = {
+    "path",
+    "file",
+    "file_path",
+    "filepath",
+    "filename",
+    "source",
+    "target",
+    "destination",
+    "workdir",
+    "cwd",
+    "out",
+    "output_path",
+}
+_COMMAND_KEYS = {"cmd", "command", "commandline", "script", "input"}
+_PATCH_PATH_RE = re.compile(r"(?m)^\*\*\* (?:Add|Update|Delete|Move to) File: (.+?)\s*$")
+_SHELL_TARGET_RE = re.compile(
+    r"(?i)(?:(?<![<=\-])>{1,2}|-o|--output|--out|--destination|--target|"
+    r"-literalpath|-path)\s*[\"']?$"
+)
+
+
+def _classify(tool: str, args: str = "") -> str:
+    if _WRITE_TOOL_RE.search(tool or ""):
+        return "edit"
+    if _SHELL_TOOL_RE.search(tool or ""):
+        return "edit" if _SHELL_WRITE_RE.search(args or "") else "read"
+    if _READ_TOOL_RE.search(tool or ""):
+        return "read"
+    return "mention"
+
+
+def _command_path_action(command: str, raw_path: str) -> str:
+    """Shell 命令可能同时读输入、写输出；按路径局部上下文分类。"""
+
+    position = command.find(raw_path)
+    if position < 0:
+        return "read"
+    prefix = command[max(0, position - 120) : position]
+    segment = re.split(r"[;&|]", prefix)[-1]
+    if _SHELL_TARGET_RE.search(prefix):
+        return "edit"
+    if re.search(
+        r"(?i)\b(?:set-content|add-content|out-file|remove-item|move-item|"
+        r"copy-item|new-item|rm|mv|cp|touch|sed\s+-i|git\s+apply)\b",
+        segment,
+    ):
+        return "edit"
+    return "read"
+
+
+def _scan_paths(text: str) -> list[str]:
+    """从任意文本中抽取路径；file URL 不再被第二遍重复匹配。"""
+
+    found: list[str] = []
+    for match in _FILE_URL_RE.finditer(text):
+        found.append(match.group(0))
+    without_urls = _FILE_URL_RE.sub(" ", text)
+    for match in _QUOTED_PATH_RE.finditer(without_urls):
+        found.append(match.group("path"))
+    without_quoted = _QUOTED_PATH_RE.sub(" ", without_urls)
+    found.extend(match.group(0) for match in _PATH_RE.finditer(without_quoted))
+    return found
+
+
+def _walk_json_strings(value, key: str = "") -> Iterable[tuple[str, str]]:
+    """产出 (字段名, 字符串值)，供结构化工具参数优先提取。"""
+
+    if isinstance(value, dict):
+        for child_key, child in value.items():
+            yield from _walk_json_strings(child, str(child_key).lower())
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_json_strings(child, key)
+    elif isinstance(value, str):
+        yield key, value
+
+
+def extract_file_refs(events: list[Event], *, include_reasoning: bool = False) -> list[FileRef]:
+    """提取文件并区分 edit/read/mention；工具参数优先于自由文本。
+
+    thinking 事件默认不参与（reasoning 是显式 opt-in）；失败的工具调用
+    降级为 mention，避免把“尝试过”当成“已修改”。
+    """
+
+    best: dict[str, FileRef] = {}
+
+    def add(raw: str, action: str, confidence: str, source: str) -> None:
+        normalized = _normalize_path(raw)
+        if not _is_plausible_file(normalized) or _is_junk_path(normalized):
+            return
+        key = normalized.casefold()
+        candidate = FileRef(normalized, action, confidence, source)
+        old = best.get(key)
+        if old is None or (
+            _ACTION_RANK[action], _CONFIDENCE_RANK[confidence]
+        ) < (
+            _ACTION_RANK[old.action], _CONFIDENCE_RANK[old.confidence]
+        ):
+            best[key] = candidate
+
+    for event in events:
+        if event.kind == "thinking" and not include_reasoning:
+            continue
+        source = ref_text(event.ref)
+        if event.kind == "tool_call":
+            failed = (event.status or "").lower() in _FAILED_STATUS
+            action = "mention" if failed else _classify(event.tool, event.args)
+            high_conf = "low" if failed else "high"
+            medium_conf = "low" if failed else "medium"
+            patch_paths = _PATCH_PATH_RE.findall(event.args or "")
+            for path in patch_paths:
+                add(path, action, high_conf, source)
+
+            parsed = None
+            try:
+                parsed = json.loads(event.args)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            structured = False
+            if parsed is not None:
+                for key, value in _walk_json_strings(parsed):
+                    if key in _PATH_KEYS:
+                        key_action = action
+                        if key in {"source", "workdir", "cwd"} and not failed:
+                            key_action = "read"
+                        add(value, key_action, high_conf, source)
+                        structured = True
+                    elif key in _COMMAND_KEYS:
+                        for path in _scan_paths(value):
+                            if _is_interpreter_binary(path):
+                                continue
+                            command_action = action
+                            if not failed:
+                                command_action = (
+                                    _command_path_action(value, path)
+                                    if _SHELL_TOOL_RE.search(event.tool or "")
+                                    else action
+                                )
+                            add(path, command_action, medium_conf, source)
+                        structured = True
+            # Patch 正文包含大量代码；只信任 patch header，避免把代码 token 当文件。
+            if not patch_paths and not structured:
+                for path in _scan_paths(event.args or ""):
+                    add(path, action, medium_conf, source)
+        elif event.kind in {"user", "assistant", "meta"}:
+            for path in _scan_paths(event.text or ""):
+                add(path, "mention", "low", source)
+        elif event.kind == "thinking" and include_reasoning:
+            for path in _scan_paths(event.text or ""):
+                add(path, "mention", "low", source)
+        # tool_result 常包含 rg/构建的海量路径，不能据此声称文件被触碰。
+
+    refs = list(best.values())
+    if len(refs) > 1:
+        long_paths = [ref.path.casefold() for ref in refs if "/" in ref.path]
+        long_basenames = {p.rsplit("/", 1)[-1] for p in long_paths}
+        refs = [
+            ref
+            for ref in refs
+            if (
+                "/" not in ref.path
+                and ref.path.casefold() not in long_basenames
+            )
+            or (
+                "/" in ref.path
+                and not any(
+                    lp != ref.path.casefold()
+                    and lp.endswith("/" + ref.path.casefold())
+                    for lp in long_paths
+                )
+            )
+        ]
+    refs.sort(
+        key=lambda ref: (
+            _ACTION_RANK[ref.action],
+            _CONFIDENCE_RANK[ref.confidence],
+            ref.path.casefold(),
+        )
+    )
+    return refs
+
+
+def extract_files(events: list[Event], *, include_reasoning: bool = False) -> list[str]:
+    """兼容旧接口：返回完整、未静默截断的路径列表。"""
+
+    return [ref.path for ref in extract_file_refs(events, include_reasoning=include_reasoning)]
+
+
+def _truncate(text: str, length: int = 400, *, full: bool = False) -> str:
+    text = text.strip()
+    if full or len(text) <= length:
+        return text
+    return text[:length] + f" …（截断，原文 {len(text)} 字符，--full 查看完整）"
+
+
+def _head_tail(items: list[Event], limit: int | None) -> tuple[list[Event], int]:
+    if limit is None or len(items) <= limit:
+        return items, 0
+    head = limit // 2
+    return items[:head] + items[-(limit - head) :], len(items) - limit
+
+
+def _dedupe_events(events: Iterable[Event]) -> list[Event]:
+    seen: set[tuple[str, str]] = set()
+    output: list[Event] = []
+    for event in events:
+        key = (event.kind, event.text.strip())
+        if not key[1] or key in seen:
+            continue
+        seen.add(key)
+        output.append(event)
+    return output
+
+
+_META_HIGHLIGHT_RE = re.compile(
+    r"(?i)压缩摘要|checkpoint|compaction|context compact|计划摘要|handoff"
+)
+
+
+def _yaml_scalar(value: str) -> str:
+    """JSON 字符串也是合法 YAML 标量，避免冒号、井号和引号破坏 frontmatter。"""
+
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _short_heading_id(session_id: str, display_id: str | None = None) -> str:
+    if display_id:
+        return display_id
+    if session_id.startswith("session-") and len(session_id) > 12:
+        return session_id[:12]
+    if len(session_id) >= 8:
+        return session_id[:8]
+    return session_id or "sess"
+
+
+def _head_tail_split(items: list[Event], head: int, tail: int) -> tuple[list[Event], int]:
+    total = head + tail
+    if len(items) <= total:
+        return items, 0
+    return items[:head] + items[-tail:], len(items) - total
+
+
+def build_digest(
+    *,
+    source: str,
+    session_id: str,
+    title: str,
+    date: str,
+    events: list[Event],
+    model: str | None = None,
+    cwd: str | None = None,
+    thread_id: str | None = None,
+    full: bool = False,
+    unsafe_raw: bool = False,
+    include_reasoning: bool = False,
+    compact: bool = False,
+    display_id: str | None = None,
+) -> str:
+    """生成 digest；full 不取消脱敏，也不隐式公开 reasoning。
+
+    compact=True 用于 show 默认输出：优先保留用户目标、助手最终结论、文件清单和失败项，
+    将冗长工具调用与成功工具结果折叠为计数摘要，避免撞终端输出截断线。
+    """
+
+    compact = compact and not full
+    redact.reset_counter()
+    if unsafe_raw:
+        safe_events = list(events)
+        safe_title, safe_model, safe_cwd = title, model, cwd
+    else:
+        safe_events = [
+            Event(
+                kind=event.kind,
+                text=redact.redact(event.text),
+                tool=event.tool,
+                args=redact.redact(event.args),
+                ref=event.ref,
+                ts=event.ts,
+                status=event.status,
+                error=event.error,
+            )
+            for event in events
+        ]
+        safe_title = redact.redact(title)
+        safe_model = redact.redact(model or "") or None
+        safe_cwd = redact.redact(cwd or "") or None
+
+    file_refs = extract_file_refs(safe_events, include_reasoning=include_reasoning)
+    grouped = {
+        action: [ref.path for ref in file_refs if ref.action == action]
+        for action in ("edit", "read", "mention")
+    }
+    all_files = [ref.path for ref in file_refs]
+    user_turns = sum(event.kind == "user" for event in safe_events)
+    tool_calls = sum(event.kind == "tool_call" for event in safe_events)
+    heading_id = _short_heading_id(session_id, display_id)
+
+    frontmatter = [
+        "---",
+        "schema_version: 2",
+        f"source: {_yaml_scalar(source)}",
+        f"session_id: {_yaml_scalar(session_id)}",
+    ]
+    if thread_id:
+        frontmatter.append(f"thread_id: {_yaml_scalar(thread_id)}")
+        frontmatter.append(f"resume_uri: {_yaml_scalar('codex://threads/' + thread_id)}")
+    frontmatter.extend(
+        [
+            f"title: {_yaml_scalar(safe_title or '(无)')}",
+            f"date: {_yaml_scalar(date)}",
+        ]
+    )
+    if safe_model:
+        frontmatter.append(f"model: {_yaml_scalar(safe_model)}")
+    if safe_cwd:
+        frontmatter.append(f"cwd: {_yaml_scalar(safe_cwd)}")
+    if compact:
+        if grouped["edit"]:
+            frontmatter.append(
+                "files_edit: " + json.dumps(grouped["edit"][:30], ensure_ascii=False)
+            )
+    else:
+        if all_files:
+            # 兼容 v1；它是全部引用的聚合，不代表每项都被修改。
+            frontmatter.append(
+                "files_touched: " + json.dumps(all_files[:30], ensure_ascii=False)
+            )
+            if len(all_files) > 30:
+                frontmatter.append(f"files_touched_omitted: {len(all_files) - 30}")
+        for action in ("edit", "read", "mention"):
+            if grouped[action]:
+                frontmatter.append(
+                    f"files_{action}: " + json.dumps(grouped[action][:30], ensure_ascii=False)
+                )
+    frontmatter.extend(
+        [
+            f"user_turns: {user_turns}",
+            f"tool_calls: {tool_calls}",
+            f"reasoning_included: {'true' if include_reasoning else 'false'}",
+            f"redacted: {'false' if unsafe_raw else 'true'}",
+            "---",
+            "",
+        ]
+    )
+
+    output = ["\n".join(frontmatter), f"# digest · {source} · {heading_id}", ""]
+
+    output.append("## 1. 用户目标")
+    users = [event for event in safe_events if event.kind == "user"]
+    if compact:
+        shown_users, user_gap = _head_tail_split(users, 3, 9)
+        user_char_limit = 2000 if len(shown_users) <= 5 else 1200
+    else:
+        shown_users, user_gap = _head_tail(users, None if full else 20)
+        user_char_limit = 2000
+    for event in shown_users:
+        output.append(
+            f"- （{ref_text(event.ref)}）{_truncate(event.text, user_char_limit, full=full)}"
+        )
+    if user_gap:
+        output.append(f"- …（中间省略 {user_gap} 个用户 turn）")
+    if not users:
+        output.append("- （无）")
+    output.append("")
+
+    output.append("## 2. 摘要与最终结论")
+    highlights = _dedupe_events(
+        event
+        for event in safe_events
+        if event.kind == "meta" and _META_HIGHLIGHT_RE.search(event.text or "")
+    )
+    shown_highlights, meta_gap = _head_tail(highlights, None if full else 6)
+    for event in shown_highlights:
+        output.append(
+            f"- （{ref_text(event.ref)}）[摘要] {_truncate(event.text, 1000, full=full)}"
+        )
+    if meta_gap:
+        output.append(f"- …（中间省略 {meta_gap} 条重复/历史摘要）")
+
+    narrative_kinds = {"assistant"}
+    if include_reasoning:
+        narrative_kinds.add("thinking")
+    narratives = [event for event in safe_events if event.kind in narrative_kinds]
+    if compact:
+        shown_narratives, narrative_gap = _head_tail_split(narratives, 2, 10)
+    else:
+        shown_narratives, narrative_gap = _head_tail(narratives, None if full else 40)
+    tail_focus_start = max(0, len(shown_narratives) - 3)
+    for idx, event in enumerate(shown_narratives):
+        label = "思考" if event.kind == "thinking" else "正文"
+        if event.kind == "thinking":
+            limit = 500
+        elif compact and len(shown_narratives) > 4 and idx < tail_focus_start:
+            limit = 600
+        else:
+            limit = 4000
+        output.append(
+            f"- （{ref_text(event.ref)}）[{label}] "
+            f"{_truncate(event.text, limit, full=full)}"
+        )
+    if narrative_gap:
+        output.append(f"- …（中间省略 {narrative_gap} 条正文/思考）")
+    if not shown_highlights and not narratives:
+        output.append("- （无）")
+    output.append("")
+
+    output.append("## 3. 工具调用")
+    calls = [event for event in safe_events if event.kind == "tool_call"]
+    if compact:
+        if calls:
+            by_tool = Counter(event.tool or "?" for event in calls)
+            summary = ", ".join(
+                f"{tool}×{count}" for tool, count in by_tool.most_common(12)
+            )
+            if len(by_tool) > 12:
+                summary += f" 等 {len(by_tool)} 种"
+            output.append(
+                f"- 共 {len(calls)} 次调用：{summary}（加 --with-tools 查看逐条调用）"
+            )
+            failed_calls = [
+                event
+                for event in calls
+                if (event.status or "").lower() in _FAILED_STATUS
+            ]
+            for event in failed_calls[:10]:
+                output.append(
+                    f"- （{ref_text(event.ref)}）[失败] {_TICK}{event.tool}{_TICK} "
+                    f"{_truncate(event.args, 300, full=False)}"
+                )
+        else:
+            output.append("- （无）")
+    else:
+        shown_calls, call_gap = _head_tail(calls, None if full else 60)
+        for event in shown_calls:
+            output.append(
+                f"- （{ref_text(event.ref)}）{_TICK}{event.tool}{_TICK} "
+                f"{_truncate(event.args, 300, full=full)}"
+            )
+        if call_gap:
+            output.append(f"- …（中间省略 {call_gap} 条工具调用）")
+        if not calls:
+            output.append("- （无）")
+    output.append("")
+
+    output.append("## 4. 工具结果与验证")
+    results = [event for event in safe_events if event.kind == "tool_result"]
+    if compact:
+        failed_results = [
+            event
+            for event in results
+            if (event.status or "").lower() in _FAILED_STATUS
+        ]
+        if failed_results:
+            for event in failed_results[:10]:
+                output.append(
+                    f"- （{ref_text(event.ref)}）[失败] "
+                    f"{_truncate(event.text, 800, full=False)}"
+                )
+            if len(failed_results) > 10:
+                output.append(f"- …（另有 {len(failed_results) - 10} 条失败工具结果）")
+            ok_count = len(results) - len(failed_results)
+            if ok_count:
+                output.append(
+                    f"- （另有 {ok_count} 条正常工具结果已省略；加 --with-tools 查看）"
+                )
+        elif results:
+            output.append(
+                f"- 无失败记录（共 {len(results)} 条工具结果；加 --with-tools 查看，或用 source <ref> 按需回查）"
+            )
+        else:
+            output.append("- （无）")
+    else:
+        shown_results, result_gap = _head_tail(results, None if full else 20)
+        for event in shown_results:
+            failed = (event.status or "").lower() in _FAILED_STATUS
+            marker = "[失败] " if failed else ""
+            output.append(
+                f"- （{ref_text(event.ref)}）{marker}{_truncate(event.text, 800, full=full)}"
+            )
+        if result_gap:
+            output.append(f"- …（中间省略 {result_gap} 条工具结果）")
+        if not results:
+            output.append("- （无）")
+    output.append("")
+
+    output.append("## 5. 涉及文件（✎修改 · ◉读取 · ·提及）")
+    marks = {"edit": "✎", "read": "◉", "mention": "·"}
+    file_limit = 40 if compact else 120
+    shown_files = file_refs if full else file_refs[:file_limit]
+    for file_ref in shown_files:
+        output.append(f"- {marks[file_ref.action]} {_TICK}{file_ref.path}{_TICK}")
+    if len(file_refs) > len(shown_files):
+        output.append(
+            f"- …（另有 {len(file_refs) - len(shown_files)} 个，使用 files 查看）"
+        )
+    if not file_refs:
+        output.append("- （未识别到路径）")
+    output.append("")
+
+    output.append("## 6. 来源与复核")
+    distribution = Counter(event.kind for event in safe_events)
+    output.append(
+        "- 事件总数：{}；类型分布：{}".format(
+            len(safe_events),
+            ", ".join(f"{kind}={count}" for kind, count in distribution.items()),
+        )
+    )
+    output.append("- 使用 hub.py source [agent] <session> <ref> 按 ref 复核。")
+    if not unsafe_raw:
+        output.append(f"- 默认脱敏已命中 {redact.last_hits()} 处；--full 不取消脱敏。")
+    output.append("")
+
+    return "\n".join(output)
