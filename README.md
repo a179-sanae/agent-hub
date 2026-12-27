@@ -76,6 +76,11 @@ ahub grep "termA" --or "termB" --exclude "<current-session-id>" --max-tokens 150
 ahub show 01a06eed --max-tokens 2500
 ahub show pi 01a06eed --with-tools
 
+# Low-token takeover for a compacted/checkpointed session (latest summary + optional tail)
+ahub show 67d30d15 --checkpoint
+ahub show 67d30d15 --checkpoint --with-tail
+ahub show 67d30d15 --all-checkpoints --max-tokens 4000
+
 # Inspect touched files with inferred actions (edit / read / mention)
 ahub files 01a06eed --actions
 
@@ -89,7 +94,7 @@ ahub source 01a06eed "line=42"
 | :--- | :--- |
 | `list [agent]` | List sessions ordered by last activity. Supports `-n/--limit`, `--query`, `--cwd`, `--since`, `--until`, `--all`, `--compact`, `--max-chars`, `--max-tokens`, `--json`, `--unsafe-raw`. |
 | `grep query [agent]` | Parallel event-level content search. Supports `--text-only`, `--role`, `--and`, `--or`, `-e/--regex`, `--exclude`, `-n/--limit`, `--max-hits`, `--context`, `--cwd`, `--since`, `--until`, `--all`, `--include-reasoning`, `--no-prefilter`, `--compact`, `--max-chars`, `--max-tokens`, `--json`, `--unsafe-raw`. |
-| `show [agent] id` | Print a redacted takeover view to stdout (auto-resolves agent if omitted). Supports `--with-tools`, `--compact`, `--full`, `--include-reasoning`, `--unsafe-raw`, `--max-chars`, `--max-tokens`. |
+| `show [agent] id` | Print a redacted takeover view to stdout (auto-resolves agent if omitted). Supports `--checkpoint`/`--compact-summary` (read-only latest compaction summary), `--all-checkpoints`, `--with-tail` (post-compaction incremental turns/files), `--with-tools`, `--compact`, `--full`, `--include-reasoning`, `--unsafe-raw`, `--max-chars`, `--max-tokens`. |
 | `digest [agent] id` | Write a digest markdown file into `digests/`. Supports `--full`, `--include-reasoning`, `--unsafe-raw`. |
 | `files [agent] id` | List files referenced in the session (`--actions` adds `edit`/`read`/`mention` and confidence). Supports `--include-reasoning`, `--unsafe-raw`, `--json`. |
 | `source [agent] id ref...` | Look up normalized source events by exact ref (`line=N` for JSONL, `part=<id>` for SQLite/FTS). Supports `--include-reasoning`, `--unsafe-raw`, `--max-chars`, `--max-tokens`, `--json`. |

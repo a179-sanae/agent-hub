@@ -75,6 +75,11 @@ ahub grep "词A" --or "词B" --exclude "<当前会话ID>" --max-tokens 1500
 ahub show 01a06eed --max-tokens 2500
 ahub show pi 01a06eed --with-tools
 
+# 接手刚刚压缩过（compact/checkpoint）的会话：只读提取最新完整压缩摘要，可选附带压缩后增量
+ahub show 67d30d15 --checkpoint
+ahub show 67d30d15 --checkpoint --with-tail
+ahub show 67d30d15 --all-checkpoints --max-tokens 4000
+
 # 看会话涉及了哪些文件，以及是修改、读取还是仅提及
 ahub files 01a06eed --actions
 
@@ -88,7 +93,7 @@ ahub source 01a06eed "line=42"
 | :--- | :--- |
 | `list [agent]` | 按最后活跃时间倒序列会话，支持 `-n/--limit` / `--query` / `--cwd` / `--since` / `--until` / `--all` / `--compact` / `--max-chars` / `--max-tokens` / `--json` / `--unsafe-raw` |
 | `grep query [agent]` | 并行搜会话正文，支持 `--text-only` / `--role` / `--and` / `--or` / `-e/--regex` / `--exclude` / `-n/--limit` / `--max-hits` / `--context` / `--cwd` / `--since` / `--until` / `--all` / `--include-reasoning` / `--no-prefilter` / `--compact` / `--max-chars` / `--max-tokens` / `--json` / `--unsafe-raw` |
-| `show [agent] id` | 输出精简接手视图（目标、近期结论、文件清单、工具次数与失败项），支持 `--with-tools` / `--compact` / `--full` / `--include-reasoning` / `--unsafe-raw` / `--max-chars` / `--max-tokens` |
+| `show [agent] id` | 输出精简接手视图（目标、近期结论、文件清单、工具次数与失败项），支持 `--checkpoint`/`--compact-summary`（只读最新压缩摘要）/ `--all-checkpoints` / `--with-tail`（附带压缩点后新增对话与文件）/ `--with-tools` / `--compact` / `--full` / `--include-reasoning` / `--unsafe-raw` / `--max-chars` / `--max-tokens` |
 | `digest [agent] id` | 把摘要落盘到 `digests/` 作为本地缓存，支持 `--full` / `--include-reasoning` / `--unsafe-raw` |
 | `files [agent] id` | 提取会话涉及的文件清单，`--actions` 标注 `edit` / `read` / `mention` 及置信度；支持 `--include-reasoning` / `--unsafe-raw` / `--json` |
 | `source [agent] id ref...` | 按精确出处回查单条事件（JSONL 用 `line=N`，SQLite/FTS 用 `part=<id>`），支持 `--include-reasoning` / `--unsafe-raw` / `--max-chars` / `--max-tokens` / `--json` |

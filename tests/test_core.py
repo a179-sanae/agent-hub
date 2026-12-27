@@ -13,8 +13,12 @@ from unittest.mock import patch
 from agent_hub import cli as hub
 from agent_hub import sync_skill
 from agent_hub.core import redact, registry, sqlgrep, zstd_util
-from agent_hub.core.digest import build_digest, extract_file_refs
-from agent_hub.core.events import Event, SourceRef, ref_matches, ref_text
+from agent_hub.core.digest import (
+    build_checkpoint_summary,
+    build_digest,
+    extract_file_refs,
+)
+from agent_hub.core.events import Event, SourceRef, is_compaction_event, ref_matches, ref_text
 from agent_hub.core.registry import PKG_ROOT, REPO_ROOT, agent_dir, workspace_root
 from agent_hub.core.resolve import dedupe_by_id, resolve_session, unique_prefixes
 from agent_hub.core.session import SessionInfo
@@ -782,6 +786,139 @@ class RegistryAndPackagingTests(unittest.TestCase):
                     1,
                 )
                 self.assertTrue(link.is_symlink())
+
+
+class CheckpointSummaryTests(unittest.TestCase):
+    def test_latest_all_tail_redaction_and_empty_notices(self):
+        long_latest = "LATEST-BODY-" + ("Z" * 1800) + " api_key=abcdefghijklmnop"
+        events = [
+            Event("user", "old user request", ref=SourceRef(line=1)),
+            Event(
+                "tool_call",
+                tool="write",
+                args=json.dumps({"path": "F:/workspace/old_file.py"}),
+                ref=SourceRef(line=2),
+            ),
+            Event(
+                "meta",
+                "CHECKPOINT 截断摘要：\nOLD-SUMMARY-1",
+                ref=SourceRef(line=10, step="9"),
+                ts="2026-12-27T10:00:00Z",
+                subtype="compaction",
+            ),
+            Event(
+                "meta",
+                "CHECKPOINT 截断摘要：\n" + long_latest,
+                ref=SourceRef(line=20, step="19"),
+                ts="2026-12-27T11:00:00Z",
+                subtype="compaction",
+            ),
+            Event("user", "follow-up question after compact", ref=SourceRef(line=21)),
+            Event(
+                "tool_call",
+                tool="edit",
+                args=json.dumps({"path": "F:/workspace/new_tail.py"}),
+                ref=SourceRef(line=22),
+            ),
+            Event("assistant", "follow-up answer done", ref=SourceRef(line=23)),
+        ]
+        self.assertTrue(is_compaction_event(events[2]))
+        self.assertFalse(is_compaction_event(events[0]))
+
+        # 1. Default: latest only, untruncated, redacted, hints about tail
+        text, has_cp = build_checkpoint_summary(
+            source="antigravity",
+            session_id="67d30d15-643e-4b60-85f2-88be1035b9a9",
+            title="demo",
+            date="2026-12-27",
+            events=events,
+        )
+        self.assertTrue(has_cp)
+        self.assertIn("Z" * 1800, text)
+        self.assertNotIn("OLD-SUMMARY-1", text)
+        self.assertNotIn("abcdefghijklmnop", text)
+        self.assertIn("line=20 step=19", text)
+        self.assertIn("checkpoints_total: 2", text)
+        self.assertIn("tail_user_turns: 1", text)
+        self.assertIn("--with-tail", text)
+        self.assertNotIn("old_file.py", text)
+
+        # 2. --all-checkpoints includes both summaries in chronological order
+        all_text, has_all = build_checkpoint_summary(
+            source="antigravity",
+            session_id="67d30d15-643e-4b60-85f2-88be1035b9a9",
+            title="demo",
+            date="2026-12-27",
+            events=events,
+            all_checkpoints=True,
+        )
+        self.assertTrue(has_all)
+        self.assertIn("OLD-SUMMARY-1", all_text)
+        self.assertIn("LATEST-BODY-", all_text)
+        self.assertLess(all_text.index("OLD-SUMMARY-1"), all_text.index("LATEST-BODY-"))
+
+        # 3. --with-tail includes ONLY post-checkpoint dialogue and files
+        tail_text, _ = build_checkpoint_summary(
+            source="antigravity",
+            session_id="67d30d15-643e-4b60-85f2-88be1035b9a9",
+            title="demo",
+            date="2026-12-27",
+            events=events,
+            with_tail=True,
+        )
+        self.assertIn("follow-up question after compact", tail_text)
+        self.assertIn("follow-up answer done", tail_text)
+        self.assertIn("F:/workspace/new_tail.py", tail_text)
+        self.assertNotIn("old user request", tail_text)
+        self.assertNotIn("old_file.py", tail_text)
+
+        # 4. Regular compact digest keeps newest 2 highlights and points to --checkpoint
+        multi = [
+            Event("meta", f"压缩摘要：\nsummary-{i}", ref=SourceRef(line=i), subtype="compaction")
+            for i in range(1, 5)
+        ]
+        compact_digest = build_digest(
+            source="pi",
+            session_id="session-12345678",
+            title="t",
+            date="2026-12-27",
+            events=multi,
+            compact=True,
+        )
+        self.assertNotIn("summary-1", compact_digest)
+        self.assertIn("summary-3", compact_digest)
+        self.assertIn("summary-4", compact_digest)
+        self.assertIn("--checkpoint", compact_digest)
+
+        # 5. Sessions without readable checkpoints return clear notice (never full log dump)
+        no_cp_text, has_no_cp = build_checkpoint_summary(
+            source="pi",
+            session_id="sid-12345678",
+            title="t",
+            date="2026-12-27",
+            events=[Event("user", "secret raw body should not dump", ref=SourceRef(line=1))],
+        )
+        self.assertFalse(has_no_cp)
+        self.assertIn("无 compact/checkpoint 压缩摘要记录", no_cp_text)
+        self.assertNotIn("secret raw body should not dump", no_cp_text)
+        self.assertIn("ahub show pi sid-1234", no_cp_text)
+
+        enc_text, has_enc = build_checkpoint_summary(
+            source="codex",
+            session_id="01a2702f-0000",
+            title="t",
+            date="2026-12-27",
+            events=[
+                Event(
+                    "meta",
+                    "encrypted",
+                    ref=SourceRef(line=5),
+                    subtype="compaction_encrypted",
+                )
+            ],
+        )
+        self.assertFalse(has_enc)
+        self.assertIn("加密压缩内容", enc_text)
 
 
 if __name__ == "__main__":

@@ -228,8 +228,27 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             )
         elif t == "compaction":
             summary = d.get("summary")
-            summary_text = summary.strip() if isinstance(summary, str) else str(summary or "")
-            events.append(Event("meta", "压缩摘要：\n" + summary_text, ref=ref, ts=ts))
+            summary_text = summary.strip() if isinstance(summary, str) else str(summary or "").strip()
+            if summary_text:
+                events.append(
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + summary_text,
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+            else:
+                events.append(
+                    Event(
+                        "meta",
+                        "compaction（无摘要正文）",
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
+                )
         elif t == "custom" and d.get("customType") in {
             "om.observations.recorded",
             "om.reflections.recorded",
@@ -250,6 +269,7 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     f"压缩摘要（{custom_type}）：\n{value}",
                     ref=ref,
                     ts=ts,
+                    subtype="observation",
                 )
             )
         elif t == "message":

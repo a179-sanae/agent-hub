@@ -38,6 +38,9 @@ ahub grep 'content words' claude_code --json
 
 # Auto-resolve by ID across agents, or specify a slug (--max-chars/--max-tokens caps length)
 ahub show '<session-id>' --max-tokens 2500
+ahub show '<session-id>' --checkpoint
+ahub show '<session-id>' --checkpoint --with-tail
+ahub show '<session-id>' --all-checkpoints --max-tokens 4000
 ahub show antigravity '<session-id>' --with-tools
 ahub files '<session-id>' --actions
 ahub source '<session-id>' 'line=42'
@@ -66,12 +69,21 @@ ahub doctor --live
      seems to miss something, rerun with `--no-prefilter` before suspecting the data.
 2. `show` defaults to a concise takeover view (user goals, full recent assistant
    conclusions, file list, tool counts + failed tool calls/results) so stdout
-   stays under tool truncation limits. Add `--max-tokens <N>` or `--max-chars <N>`
-   on `show`/`grep`/`list`/`source` for line-safe budget capping (preserves intact
-   refs), or `--compact` on `list`/`grep` for ultra-compact TSV output. Add
-   `--with-tools` to expand every tool call/result, or `--full` to remove all
-   truncation. Use `digest` to write an ignored intermediate file. Default output
-   is redacted and excludes reasoning.
+   stays under tool truncation limits.
+   - For sessions that have been compacted/checkpointed (Antigravity, Claude Code,
+     Codex plaintext compactions, Pi, DSH, Alma, ZCode, OpenCode), prefer
+     `ahub show <session-id> --checkpoint` (alias `--compact-summary`) to read
+     the full latest compaction summary without pre-compaction noise; add
+     `--with-tail` when follow-up turns exist after the latest checkpoint, or
+     `--all-checkpoints` to inspect all historical compaction nodes. If a
+     session has no readable compaction summary, `ahub` prints a clear notice
+     and points you back to regular `ahub show` (never dumping full logs).
+   - Add `--max-tokens <N>` or `--max-chars <N>` on `show`/`grep`/`list`/`source`
+     for line-safe budget capping (preserves intact refs), or `--compact` on
+     `list`/`grep` for ultra-compact TSV output. Add `--with-tools` to expand
+     every tool call/result, or `--full` to remove all truncation. Use `digest`
+     to write an ignored intermediate file. Default output is redacted and
+     excludes reasoning.
 3. Recheck material claims with `ahub source [agent] <session-id> <ref>` using the
    emitted ref. JSONL refs contain an exact `line=N`; SQLite/Antigravity-FTS refs
    contain an exact `part=<id>`.

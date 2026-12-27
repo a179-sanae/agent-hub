@@ -18,7 +18,11 @@ from pathlib import Path
 
 from agent_hub import __version__
 from agent_hub.core import redact
-from agent_hub.core.digest import build_digest, extract_file_refs
+from agent_hub.core.digest import (
+    build_checkpoint_summary,
+    build_digest,
+    extract_file_refs,
+)
 from agent_hub.core.events import Event, ref_matches, ref_text
 from agent_hub.core.registry import (
     agent_dir,
@@ -67,7 +71,7 @@ _AGENT_ALIASES = {
 _SUBCOMMAND_EXAMPLES = {
     "list": "ahub list [agent] -n 10 [--cwd <词>] [--compact]",
     "grep": "ahub grep '<词>' [agent] [--text-only] [--and '<词2>'] [--compact]",
-    "show": "ahub show [agent] <session_id> [--max-tokens 2000] [--with-tools]",
+    "show": "ahub show [agent] <session_id> [--checkpoint] [--with-tail] [--max-tokens 2000]",
     "digest": "ahub digest [agent] <session_id> [--full]",
     "files": "ahub files [agent] <session_id> [--actions]",
     "handoff": "ahub handoff [agent] <session_id> [--goal '<目标>']",
@@ -602,15 +606,39 @@ def cmd_list(args) -> int:
 def cmd_show(args) -> int:
     agent, prefix, _ = _unpack_target(args)
     with_tools = bool(getattr(args, "with_tools", False))
-    budget = _resolve_char_budget(args)
-    _, text, session, _ = _digest_for(
-        agent,
-        prefix,
-        full=args.full,
-        unsafe_raw=args.unsafe_raw,
-        include_reasoning=args.include_reasoning,
-        compact=not args.full and not with_tools,
+    checkpoint_mode = bool(
+        getattr(args, "checkpoint", False)
+        or getattr(args, "all_checkpoints", False)
+        or getattr(args, "with_tail", False)
     )
+    budget = _resolve_char_budget(args)
+    if checkpoint_mode:
+        resolved_agent, _, session, events = _resolve_session_events(agent, prefix)
+        text, _ = build_checkpoint_summary(
+            source=resolved_agent,
+            session_id=session.session_id,
+            title=session.title,
+            date=session.date,
+            events=events,
+            model=session.model,
+            cwd=session.cwd,
+            thread_id=session.thread_id or None,
+            all_checkpoints=bool(getattr(args, "all_checkpoints", False)),
+            with_tail=bool(getattr(args, "with_tail", False)),
+            with_tools=with_tools,
+            full=bool(getattr(args, "full", False)),
+            unsafe_raw=bool(getattr(args, "unsafe_raw", False)),
+            include_reasoning=bool(getattr(args, "include_reasoning", False)),
+        )
+    else:
+        _, text, session, _ = _digest_for(
+            agent,
+            prefix,
+            full=args.full,
+            unsafe_raw=args.unsafe_raw,
+            include_reasoning=args.include_reasoning,
+            compact=not args.full and not with_tools,
+        )
     rendered = _apply_char_budget(
         text,
         budget,
@@ -653,6 +681,7 @@ def _redact_events(events: list[Event]) -> list[Event]:
             ts=event.ts,
             status=event.status,
             error=redact.redact(event.error),
+            subtype=event.subtype,
         )
         for event in events
     ]
@@ -868,6 +897,7 @@ def cmd_source(args) -> int:
         {
             "ref": ref_text(event.ref),
             "kind": event.kind,
+            **({"subtype": event.subtype} if event.subtype else {}),
             "tool": event.tool or None,
             "args": _safe(event.args, args.unsafe_raw) or None,
             "text": _safe(event.text, args.unsafe_raw) or None,
@@ -885,7 +915,12 @@ def cmd_source(args) -> int:
     else:
         out_lines: list[str] = []
         for event in payload:
-            out_lines.append(f"## {event['ref']} [{event['kind']}]")
+            kind_label = (
+                f"{event['kind']}:{event['subtype']}"
+                if event.get("subtype")
+                else event["kind"]
+            )
+            out_lines.append(f"## {event['ref']} [{kind_label}]")
             if event["tool"]:
                 out_lines.append(f"tool: {event['tool']}")
             if event["status"]:
@@ -2006,6 +2041,23 @@ def build_parser() -> argparse.ArgumentParser:
             help="[agent] <会话 ID>（省略 agent 时自动跨平台定位）",
         )
         if name == "show":
+            command.add_argument(
+                "--checkpoint",
+                "--compact-summary",
+                dest="checkpoint",
+                action="store_true",
+                help="只读压缩摘要模式：默认精准提取最新一条 compact/checkpoint 摘要正文（适合刚压缩会话低 token 续接）",
+            )
+            command.add_argument(
+                "--all-checkpoints",
+                action="store_true",
+                help="输出全部历史 compact/checkpoint 压缩摘要节点（自动启用 --checkpoint 模式）",
+            )
+            command.add_argument(
+                "--with-tail",
+                action="store_true",
+                help="在最新压缩摘要后附带压缩点之后的新增对话、失败项与涉及文件（自动启用 --checkpoint 模式）",
+            )
             command.add_argument(
                 "--with-tools",
                 action="store_true",

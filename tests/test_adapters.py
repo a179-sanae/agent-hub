@@ -1523,5 +1523,273 @@ class AdapterHardeningRegressionTests(unittest.TestCase):
             self.assertEqual(pi_res.tool, "Bash")
 
 
+class CompactionAdapterTests(unittest.TestCase):
+    def test_claude_code_codex_dsh_antigravity_pi_workbuddy_compaction_subtypes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            # 1. antigravity CHECKPOINT
+            ag = root / "ag.jsonl"
+            write_jsonl(
+                ag,
+                [
+                    {"type": "USER_INPUT", "step_index": 0, "content": "hi"},
+                    {
+                        "type": "CHECKPOINT",
+                        "step_index": 1,
+                        "created_at": "2026-12-27T15:00:00Z",
+                        "content": "AG full summary " + ("x" * 1500),
+                    },
+                ],
+            )
+            ag_cps = [e for e in antigravity.iter_events(ag) if e.subtype == "compaction"]
+            self.assertEqual(len(ag_cps), 1)
+            self.assertIn("x" * 1500, ag_cps[0].text)
+
+            # 2. claude_code compact_boundary + isCompactSummary + away_summary
+            cc = root / "cc.jsonl"
+            write_jsonl(
+                cc,
+                [
+                    {
+                        "type": "system",
+                        "subtype": "compact_boundary",
+                        "uuid": "b1",
+                        "content": "Conversation compacted",
+                    },
+                    {
+                        "type": "user",
+                        "uuid": "u-sum",
+                        "isCompactSummary": True,
+                        "message": {"role": "user", "content": "CC summary body"},
+                    },
+                    {
+                        "type": "system",
+                        "subtype": "away_summary",
+                        "uuid": "a1",
+                        "content": "Quick recap note",
+                    },
+                    {
+                        "type": "user",
+                        "uuid": "u-real",
+                        "message": {"role": "user", "content": "Real user follow-up"},
+                    },
+                ],
+            )
+            cc_events = claude_code.iter_events(cc)
+            self.assertEqual(
+                [e.subtype for e in cc_events if e.kind == "meta"],
+                ["compaction_boundary", "compaction", ""],
+            )
+            self.assertIn("CC summary body", cc_events[1].text)
+            self.assertIn("Quick recap note", cc_events[2].text)
+            self.assertEqual([e.text for e in cc_events if e.kind == "user"], ["Real user follow-up"])
+
+            # 3. codex compacted (plaintext + encrypted-only) and context_compacted
+            cx = root / "cx.jsonl"
+            write_jsonl(
+                cx,
+                [
+                    {
+                        "timestamp": "2026-12-13T16:00:00Z",
+                        "type": "compacted",
+                        "payload": {"message": "Codex plaintext summary"},
+                    },
+                    {
+                        "timestamp": "2026-12-13T16:10:00Z",
+                        "type": "compacted",
+                        "payload": {
+                            "message": "",
+                            "replacement_history": [
+                                {"type": "compaction", "encrypted_content": "gAAAAAB..."}
+                            ],
+                        },
+                    },
+                    {
+                        "timestamp": "2026-12-13T16:11:00Z",
+                        "type": "event_msg",
+                        "payload": {"type": "context_compacted"},
+                    },
+                ],
+            )
+            cx_events = codex.iter_events(cx)
+            self.assertEqual(
+                [e.subtype for e in cx_events],
+                ["compaction", "compaction_encrypted", "compaction_boundary"],
+            )
+            self.assertIn("Codex plaintext summary", cx_events[0].text)
+
+            # 4. dsh compaction/start + compaction/summary + compaction/end
+            dsh_f = root / "dsh.jsonl"
+            write_jsonl(
+                dsh_f,
+                [
+                    {"type": "compaction/start", "seq": 1, "time": 1794032415000, "data": {}},
+                    {
+                        "type": "compaction/summary",
+                        "seq": 2,
+                        "time": 1794032445000,
+                        "data": {"summary": [{"type": "text", "text": "DSH full summary"}]},
+                    },
+                    {"type": "compaction/end", "seq": 3, "time": 1794032446000, "data": {}},
+                ],
+            )
+            dsh_events = dsh.iter_events(dsh_f)
+            self.assertEqual(
+                [e.subtype for e in dsh_events],
+                ["compaction_boundary", "compaction", "compaction_boundary"],
+            )
+            self.assertIn("DSH full summary", dsh_events[1].text)
+
+            # 5. pi compaction vs om.observations.recorded
+            pi_f = root / "pi.jsonl"
+            write_jsonl(
+                pi_f,
+                [
+                    {"type": "session", "version": 3, "id": "p1"},
+                    {"type": "compaction", "id": "c1", "parentId": None, "summary": "Pi summary"},
+                    {
+                        "type": "custom",
+                        "id": "o1",
+                        "parentId": "c1",
+                        "customType": "om.observations.recorded",
+                        "data": {"observations": "Obs text"},
+                    },
+                ],
+            )
+            pi_events = pi.iter_events(pi_f)
+            self.assertEqual([e.subtype for e in pi_events if e.subtype], ["compaction", "observation"])
+
+            # 6. workbuddy defensive compaction & isCompactSummary
+            wb_f = root / "wb.jsonl"
+            write_jsonl(
+                wb_f,
+                [
+                    {
+                        "type": "message",
+                        "id": "m1",
+                        "parentId": None,
+                        "role": "user",
+                        "isCompactSummary": True,
+                        "content": [{"type": "text", "text": "WB compact summary"}],
+                    },
+                    {
+                        "type": "compaction",
+                        "id": "c2",
+                        "parentId": "m1",
+                        "summary": "WB direct compaction",
+                    },
+                ],
+            )
+            wb_cps = [e for e in workbuddy.iter_events(wb_f) if e.subtype == "compaction"]
+            self.assertEqual(len(wb_cps), 2)
+
+    def test_zcode_opencode_alma_sqlite_compaction_full_text(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            long_summary = "SUMMARY-" + ("A" * 1200)
+
+            # 1. zcode: part.type=compaction untruncated + message.summary dict + fallback body
+            zdb = root / "db" / "db.sqlite"
+            zdb.parent.mkdir(parents=True)
+            con = sqlite3.connect(zdb)
+            con.executescript(
+                """
+                CREATE TABLE session (id TEXT, title TEXT, directory TEXT, time_created INTEGER);
+                CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, sequence INTEGER, data TEXT);
+                """
+            )
+            con.execute("INSERT INTO session VALUES ('s1', 't', 'F:/demo', 1)")
+            con.execute(
+                "INSERT INTO message VALUES ('m1', 's1', 1, ?)",
+                (json.dumps({"role": "assistant"}),),
+            )
+            con.execute(
+                "INSERT INTO part VALUES ('p1', 'm1', 's1', 1, 1, ?)",
+                (json.dumps({"type": "compaction", "text": long_summary}),),
+            )
+            con.execute(
+                "INSERT INTO message VALUES ('m2', 's1', 2, ?)",
+                (json.dumps({"role": "user", "summary": {"title": "Compact summary", "body": "body-2"}}),),
+            )
+            con.execute(
+                "INSERT INTO part VALUES ('p2', 'm2', 's1', 2, 1, ?)",
+                (json.dumps({"type": "text", "synthetic": True, "text": "Full synthetic summary 2"}),),
+            )
+            con.execute(
+                "INSERT INTO part VALUES ('p3', 'm2', 's1', 2, 2, ?)",
+                (json.dumps({"type": "compaction", "auto": False}),),
+            )
+            con.execute(
+                "INSERT INTO message VALUES ('m3', 's1', 3, ?)",
+                (json.dumps({"role": "user", "summary": {"title": "Compact summary", "body": "Fallback body 3"}}),),
+            )
+            con.commit()
+            con.close()
+            z_events = zcode.iter_events(zdb, "s1")
+            z_cps = [e for e in z_events if e.subtype == "compaction"]
+            self.assertEqual(len(z_cps), 3)
+            self.assertIn("A" * 1200, z_cps[0].text)
+            self.assertIn("Full synthetic summary 2", z_cps[1].text)
+            self.assertIn("Fallback body 3", z_cps[2].text)
+            self.assertFalse(any(e.kind == "user" for e in z_events))
+
+            # 2. opencode: message.summary=True + part.type=compaction
+            odb = root / "opencode.db"
+            con = sqlite3.connect(odb)
+            con.executescript(
+                """
+                CREATE TABLE session (id TEXT, slug TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+                CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                """
+            )
+            con.execute("INSERT INTO session VALUES ('s1', 'slug', 'F:/demo', 't', 1, 2)")
+            con.execute(
+                "INSERT INTO message VALUES ('m1', 's1', 1, ?)",
+                (json.dumps({"role": "assistant", "summary": True}),),
+            )
+            con.execute(
+                "INSERT INTO part VALUES ('p1', 'm1', 's1', 1, ?)",
+                (json.dumps({"type": "text", "text": "OpenCode summary text"}),),
+            )
+            con.commit()
+            con.close()
+            o_events = opencode.iter_events(odb, "s1")
+            o_cps = [e for e in o_events if e.subtype == "compaction"]
+            self.assertEqual(len(o_cps), 1)
+            self.assertIn("OpenCode summary text", o_cps[0].text)
+
+            # 3. alma: metadata.isCompactionIndicator + compactionSummary skips UI banner
+            adb = root / "chat_threads.db"
+            con = sqlite3.connect(adb)
+            con.executescript(
+                """
+                CREATE TABLE chat_threads (id TEXT, title TEXT, model TEXT, workspace_id TEXT, created_at TEXT, updated_at TEXT);
+                CREATE TABLE chat_messages (id TEXT, thread_id TEXT, parent_id TEXT, message TEXT, metadata TEXT, created_at TEXT);
+                """
+            )
+            con.execute("INSERT INTO chat_threads VALUES ('t1', 'T', 'm', NULL, '2026-09-20T00:00:00Z', '2026-09-20T01:00:00Z')")
+            con.execute(
+                "INSERT INTO chat_messages VALUES (?, ?, NULL, ?, ?, ?)",
+                (
+                    "c-msg",
+                    "t1",
+                    json.dumps({"role": "assistant", "parts": [{"type": "text", "text": "Context Compacted banner"}]}),
+                    json.dumps({"isCompactionIndicator": True, "compactionSummary": "Alma real summary body"}),
+                    "2026-09-20T00:10:00Z",
+                ),
+            )
+            con.commit()
+            con.close()
+            a_events = alma.iter_events(adb, "t1")
+            a_cps = [e for e in a_events if e.subtype == "compaction"]
+            self.assertEqual(len(a_cps), 1)
+            self.assertIn("Alma real summary body", a_cps[0].text)
+            self.assertIn("part=c-msg:compaction", ref_text(a_cps[0].ref))
+            self.assertFalse(any(e.kind == "assistant" and "Context Compacted" in e.text for e in a_events))
+
+
 if __name__ == "__main__":
     unittest.main()

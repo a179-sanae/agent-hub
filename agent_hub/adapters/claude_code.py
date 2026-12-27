@@ -43,7 +43,7 @@ def _scan_head(p: Path, limit: int = 262144) -> tuple[str, str, str, str]:
         t = d.get("type")
         msg = d.get("message")
         msg_dict = msg if isinstance(msg, dict) else {}
-        if t == "user" and not title:
+        if t == "user" and not title and not d.get("isCompactSummary"):
             content = msg_dict.get("content")
             if isinstance(content, str):
                 if content.strip():
@@ -154,7 +154,29 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             ts = raw_ts if isinstance(raw_ts, str) else ""
             msg = d.get("message")
             msg_dict = msg if isinstance(msg, dict) else {}
-            if t == "user":
+            if t == "user" and bool(d.get("isCompactSummary")):
+                text = _text_of(msg_dict.get("content"))
+                if text:
+                    events.append(
+                        Event(
+                            "meta",
+                            "压缩摘要：\n" + text,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
+                    )
+                else:
+                    events.append(
+                        Event(
+                            "meta",
+                            "compact_summary（无正文）",
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction_boundary",
+                        )
+                    )
+            elif t == "user":
                 content = msg_dict.get("content")
                 if isinstance(content, str):
                     text = content.strip()
@@ -215,6 +237,37 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                             raw_text = b.get("text")
                             if isinstance(raw_text, str) and raw_text.strip():
                                 events.append(Event("assistant", raw_text.strip(), ref=ref, ts=ts))
+            elif t == "system" and d.get("subtype") == "compact_boundary":
+                raw_content = d.get("content")
+                note = (
+                    raw_content.strip()
+                    if isinstance(raw_content, str) and raw_content.strip()
+                    else "Conversation compacted"
+                )
+                events.append(
+                    Event(
+                        "meta",
+                        f"compact_boundary: {note}",
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
+                )
+            elif t == "system" and d.get("subtype") == "away_summary":
+                raw_content = d.get("content")
+                note = raw_content.strip() if isinstance(raw_content, str) else ""
+                events.append(
+                    Event(
+                        "meta",
+                        f"away_summary: {note}" if note else "system away_summary",
+                        ref=ref,
+                        ts=ts,
+                    )
+                )
+            elif t == "summary" and isinstance(d.get("summary"), str) and d["summary"].strip():
+                events.append(
+                    Event("meta", f"会话摘要：{d['summary'].strip()}", ref=ref, ts=ts)
+                )
             else:
                 brief = {k: d[k] for k in ("operation", "customType", "attachment") if k in d}
                 events.append(Event("meta", f"{t} {str(brief)[:100]}", ref=ref, ts=ts))

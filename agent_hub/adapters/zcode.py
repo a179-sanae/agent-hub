@@ -176,7 +176,32 @@ def _iter_db(db: Path, session_id: str) -> list[Event]:
         con.close()
 
     events: list[Event] = []
+    summary_emitted_mids: set[str] = set()
+    pending_summary: tuple[str, str, str] | None = None  # (mid, body, ts)
+
+    def _flush_pending_summary(current_mid: str | None = None) -> None:
+        nonlocal pending_summary
+        if pending_summary is None:
+            return
+        pmid, body, pts = pending_summary
+        if current_mid is not None and pmid == current_mid:
+            return
+        if pmid not in summary_emitted_mids and body:
+            events.append(
+                Event(
+                    "meta",
+                    "压缩摘要：\n" + body,
+                    ref=SourceRef(event_id=pmid, part_id=f"{pmid}:summary"),
+                    ts=pts,
+                    subtype="compaction",
+                )
+            )
+            summary_emitted_mids.add(pmid)
+        pending_summary = None
+
     for mid, mdata, part_id, pdata, ptime in rows:
+        mid_str = str(mid or "")
+        _flush_pending_summary(mid_str)
         try:
             m = json.loads(mdata) if isinstance(mdata, str) and mdata else {}
         except json.JSONDecodeError:
@@ -188,8 +213,26 @@ def _iter_db(db: Path, session_id: str) -> list[Event]:
         if isinstance(raw_mtime, dict):
             raw_mtime = raw_mtime.get("created") or raw_mtime.get("updated")
         ts = _ms_to_date(ptime) if ptime else _ms_to_date(raw_mtime)
+        raw_summary = m.get("summary")
+        is_summary_msg = False
+        summary_body = ""
+        if raw_summary is True:
+            is_summary_msg = True
+        elif isinstance(raw_summary, dict):
+            raw_body = raw_summary.get("body")
+            if isinstance(raw_body, str) and raw_body.strip():
+                is_summary_msg = True
+                summary_body = raw_body.strip()
+            else:
+                raw_stitle = raw_summary.get("title")
+                if isinstance(raw_stitle, str) and (
+                    "compact" in raw_stitle.lower() or "summary" in raw_stitle.lower()
+                ):
+                    is_summary_msg = True
+        if is_summary_msg and summary_body and pending_summary is None:
+            pending_summary = (mid_str, summary_body, ts)
         ref = SourceRef(
-            event_id=str(mid or ""),
+            event_id=mid_str,
             part_id=str(part_id or ""),
         )
         if not isinstance(pdata, str) or not pdata:
@@ -205,6 +248,18 @@ def _iter_db(db: Path, session_id: str) -> list[Event]:
             raw_text = p.get("text")
             t = raw_text.strip() if isinstance(raw_text, str) else ""
             if t:
+                if is_summary_msg:
+                    events.append(
+                        Event(
+                            "meta",
+                            "压缩摘要：\n" + t,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
+                    )
+                    summary_emitted_mids.add(mid_str)
+                    continue
                 if role == "user":
                     t = _NOISE_RE.sub("", t).strip()  # 去 task-notification / system-reminder 注入
                     if not t or _TODOWRITE_NUDGE_RE.match(t):
@@ -223,7 +278,24 @@ def _iter_db(db: Path, session_id: str) -> list[Event]:
             raw_text = p.get("text")
             if isinstance(raw_text, str) and raw_text.strip():
                 events.append(
-                    Event("meta", f"压缩摘要：{raw_text.strip()[:300]}", ref=ref, ts=ts)
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + raw_text.strip(),
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+                summary_emitted_mids.add(mid_str)
+            else:
+                events.append(
+                    Event(
+                        "meta",
+                        "compaction_boundary",
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
                 )
         elif pt == "tool":
             raw_st = p.get("state")
@@ -270,6 +342,7 @@ def _iter_db(db: Path, session_id: str) -> list[Event]:
                 rendered = json.dumps(out, ensure_ascii=False).strip()
                 if rendered:
                     events.append(Event("tool_result", rendered, ref=ref, ts=ts))
+    _flush_pending_summary(None)
     # 模型信息（取最后一条 assistant 消息）
     for _mid, mdata, _part_id, _pdata, _ptime in reversed(rows):
         try:

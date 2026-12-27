@@ -904,14 +904,27 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     )
                 )
             elif t == "CHECKPOINT":
-                events.append(
-                    Event(
-                        "meta",
-                        "CHECKPOINT 截断摘要：\n" + content_str,
-                        ref=ref,
-                        ts=ts,
+                body = content_str.strip()
+                if body:
+                    events.append(
+                        Event(
+                            "meta",
+                            "CHECKPOINT 截断摘要：\n" + body,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
                     )
-                )
+                else:
+                    events.append(
+                        Event(
+                            "meta",
+                            "CHECKPOINT 截断边界（无正文）",
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction_boundary",
+                        )
+                    )
             else:
                 events.append(
                     Event("meta", f"未知类型 {t}：{str(d)[:120]}", ref=ref, ts=ts)

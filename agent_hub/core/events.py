@@ -74,5 +74,27 @@ class Event:
     # 工具执行状态与错误信息（源提供才有；opencode/zcode 的 state.status/state.error）
     status: str = ""
     error: str = ""
+    # 结构化子类型（如 meta 事件的 compaction / compaction_boundary / compaction_encrypted / observation）
+    subtype: str = ""
+
 
 KINDS = ("user", "assistant", "thinking", "tool_call", "tool_result", "meta")
+
+_LEGACY_COMPACTION_PREFIXES = (
+    "CHECKPOINT 截断摘要：",
+    "CHECKPOINT ",
+    "压缩摘要：",
+)
+
+
+def is_compaction_event(event: Event) -> bool:
+    """判断事件是否为携带可读正文的压缩摘要节点（结构化 subtype 优先）。"""
+
+    if event.subtype == "compaction":
+        return True
+    if event.subtype:
+        return False
+    if event.kind != "meta":
+        return False
+    text = (event.text or "").lstrip()
+    return text.startswith(_LEGACY_COMPACTION_PREFIXES)

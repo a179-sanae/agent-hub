@@ -497,6 +497,16 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     m = raw_m.strip() if isinstance(raw_m, str) else ""
                     if m:
                         _push_message("assistant", m, ref, ts)
+                elif pt == "context_compacted":
+                    events.append(
+                        Event(
+                            "meta",
+                            "event_msg/context_compacted",
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction_boundary",
+                        )
+                    )
                 else:
                     events.append(
                         Event("meta", f"event_msg/{pt} {str(p)[:80]}", ref=ref, ts=ts)
@@ -566,6 +576,47 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     events.append(
                         Event("meta", f"response_item/{pt} {str(p)[:80]}", ref=ref, ts=ts)
                     )
+            elif t == "compacted":
+                raw_msg = p.get("message")
+                msg = raw_msg.strip() if isinstance(raw_msg, str) else ""
+                if msg:
+                    events.append(
+                        Event(
+                            "meta",
+                            "压缩摘要：\n" + msg,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
+                    )
+                else:
+                    rh = p.get("replacement_history")
+                    has_encrypted = isinstance(rh, list) and any(
+                        isinstance(item, dict)
+                        and item.get("type") == "compaction"
+                        and bool(item.get("encrypted_content"))
+                        for item in rh
+                    )
+                    if has_encrypted:
+                        events.append(
+                            Event(
+                                "meta",
+                                "压缩节点（仅含服务端加密压缩内容，无明文摘要）",
+                                ref=ref,
+                                ts=ts,
+                                subtype="compaction_encrypted",
+                            )
+                        )
+                    else:
+                        events.append(
+                            Event(
+                                "meta",
+                                "compacted（无明文摘要）",
+                                ref=ref,
+                                ts=ts,
+                                subtype="compaction_boundary",
+                            )
+                        )
             elif t == "turn_context":
                 model = p.get("model") or p.get("model_provider") or ""
                 events.append(

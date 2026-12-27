@@ -199,7 +199,50 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             Event("meta", f"model: {thread_model}", ref=SourceRef(part_id="meta:model"))
         )
 
-    for mid, mdata, _meta_raw, mtime in msg_rows:
+    for mid, mdata, meta_raw, mtime in msg_rows:
+        meta_dict: dict[str, object] = {}
+        if isinstance(meta_raw, str) and meta_raw:
+            try:
+                parsed_meta = json.loads(meta_raw)
+                if isinstance(parsed_meta, dict):
+                    meta_dict = parsed_meta
+            except json.JSONDecodeError:
+                meta_dict = {}
+
+        ts = _norm_ts(mtime)
+        mid_str = str(mid)
+        is_compaction_indicator = bool(meta_dict.get("isCompactionIndicator"))
+        raw_compaction_summary = meta_dict.get("compactionSummary")
+        compaction_summary = (
+            raw_compaction_summary.strip()
+            if isinstance(raw_compaction_summary, str)
+            else ""
+        )
+        if is_compaction_indicator or compaction_summary:
+            comp_ref = SourceRef(message=mid_str, part_id=f"{mid_str}:compaction")
+            if compaction_summary:
+                events.append(
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + compaction_summary,
+                        ref=comp_ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+            else:
+                events.append(
+                    Event(
+                        "meta",
+                        "Context Compacted（无摘要正文）",
+                        ref=comp_ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
+                )
+            if is_compaction_indicator:
+                continue
+
         if not isinstance(mdata, str) or not mdata:
             continue
         try:
@@ -212,8 +255,6 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
         role = m.get("role", "unknown")
         raw_parts = m.get("parts")
         parts = raw_parts if isinstance(raw_parts, list) else []
-        ts = _norm_ts(mtime)
-        mid_str = str(mid)
 
         for idx, p in enumerate(parts):
             if not isinstance(p, dict):

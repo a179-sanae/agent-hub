@@ -186,7 +186,32 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
 
     events: list[Event] = []
     last_model_name = None
+    summary_emitted_mids: set[str] = set()
+    pending_summary: tuple[str, str, str] | None = None
+
+    def _flush_pending_summary(current_mid: str | None = None) -> None:
+        nonlocal pending_summary
+        if pending_summary is None:
+            return
+        pmid, body, pts = pending_summary
+        if current_mid is not None and pmid == current_mid:
+            return
+        if pmid not in summary_emitted_mids and body:
+            events.append(
+                Event(
+                    "meta",
+                    "压缩摘要：\n" + body,
+                    ref=SourceRef(event_id=pmid, part_id=f"{pmid}:summary"),
+                    ts=pts,
+                    subtype="compaction",
+                )
+            )
+            summary_emitted_mids.add(pmid)
+        pending_summary = None
+
     for mid, mdata, part_id, pdata, ptime in rows:
+        mid_str = str(mid or "")
+        _flush_pending_summary(mid_str)
         try:
             m = json.loads(mdata) if isinstance(mdata, str) and mdata else {}
         except json.JSONDecodeError:
@@ -199,8 +224,27 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
         model_id = model.get("modelID")
         provider_id = model.get("providerID") or ""
         model_name = f"{provider_id}/{model_id}" if model_id else None
+        ts = _ms_to_date(ptime) if ptime else ""
+        raw_summary = m.get("summary")
+        is_summary_msg = False
+        summary_body = ""
+        if raw_summary is True:
+            is_summary_msg = True
+        elif isinstance(raw_summary, dict):
+            raw_body = raw_summary.get("body")
+            if isinstance(raw_body, str) and raw_body.strip():
+                is_summary_msg = True
+                summary_body = raw_body.strip()
+            else:
+                raw_stitle = raw_summary.get("title")
+                if isinstance(raw_stitle, str) and (
+                    "compact" in raw_stitle.lower() or "summary" in raw_stitle.lower()
+                ):
+                    is_summary_msg = True
+        if is_summary_msg and summary_body and pending_summary is None:
+            pending_summary = (mid_str, summary_body, ts)
         ref = SourceRef(
-            event_id=str(mid or ""),
+            event_id=mid_str,
             part_id=str(part_id or ""),
         )
         if not isinstance(pdata, str) or not pdata:
@@ -212,11 +256,22 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
         if not isinstance(p, dict):
             continue
         pt = p.get("type")
-        ts = _ms_to_date(ptime) if ptime else ""
         if pt == "text":
             raw_text = p.get("text")
             text = raw_text.strip() if isinstance(raw_text, str) else ""
             if text:
+                if is_summary_msg:
+                    events.append(
+                        Event(
+                            "meta",
+                            "压缩摘要：\n" + text,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
+                    )
+                    summary_emitted_mids.add(mid_str)
+                    continue
                 if role == "user":
                     kind = "user"
                 elif role == "assistant":
@@ -276,11 +331,29 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             raw_text = p.get("text")
             if isinstance(raw_text, str) and raw_text.strip():
                 events.append(
-                    Event("meta", "压缩摘要：\n" + raw_text.strip(), ref=ref, ts=ts)
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + raw_text.strip(),
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+                summary_emitted_mids.add(mid_str)
+            else:
+                events.append(
+                    Event(
+                        "meta",
+                        "compaction_boundary",
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
                 )
         # step-start/step-finish/patch/file：meta 略（v1 不展开）
         if role == "assistant" and model_name:
             last_model_name = model_name
+    _flush_pending_summary(None)
     # 补模型信息
     if last_model_name and events:
         events.insert(

@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from . import redact
-from .events import Event, ref_text
+from .events import Event, is_compaction_event, ref_text
 
 _TICK = chr(96)
 _EXTENSIONS = (
@@ -398,7 +398,7 @@ def _yaml_scalar(value: str) -> str:
 def _short_heading_id(session_id: str, display_id: str | None = None) -> str:
     if display_id:
         return display_id
-    if session_id.startswith("session-") and len(session_id) > 12:
+    if session_id.startswith(("session-", "sess_")) and len(session_id) > 12:
         return session_id[:12]
     if len(session_id) >= 8:
         return session_id[:8]
@@ -410,6 +410,34 @@ def _head_tail_split(items: list[Event], head: int, tail: int) -> tuple[list[Eve
     if len(items) <= total:
         return items, 0
     return items[:head] + items[-tail:], len(items) - total
+
+
+def _strip_compaction_prefix(text: str) -> str:
+    """剥离适配器添加的固定展示前缀，保留原始压缩摘要正文。"""
+    cleaned = text.strip()
+    for prefix in ("CHECKPOINT 截断摘要：", "压缩摘要："):
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :].lstrip("\r\n ")
+    return cleaned
+
+
+def _redact_events_copy(events: list[Event], *, unsafe_raw: bool) -> list[Event]:
+    if unsafe_raw:
+        return list(events)
+    return [
+        Event(
+            kind=event.kind,
+            text=redact.redact(event.text),
+            tool=event.tool,
+            args=redact.redact(event.args),
+            ref=event.ref,
+            ts=event.ts,
+            status=event.status,
+            error=redact.redact(event.error),
+            subtype=event.subtype,
+        )
+        for event in events
+    ]
 
 
 def build_digest(
@@ -436,23 +464,10 @@ def build_digest(
 
     compact = compact and not full
     redact.reset_counter()
+    safe_events = _redact_events_copy(events, unsafe_raw=unsafe_raw)
     if unsafe_raw:
-        safe_events = list(events)
         safe_title, safe_model, safe_cwd = title, model, cwd
     else:
-        safe_events = [
-            Event(
-                kind=event.kind,
-                text=redact.redact(event.text),
-                tool=event.tool,
-                args=redact.redact(event.args),
-                ref=event.ref,
-                ts=event.ts,
-                status=event.status,
-                error=redact.redact(event.error),
-            )
-            for event in events
-        ]
         safe_title = redact.redact(title)
         safe_model = redact.redact(model or "") or None
         safe_cwd = redact.redact(cwd or "") or None
@@ -539,14 +554,23 @@ def build_digest(
     highlights = _dedupe_events(
         event
         for event in safe_events
-        if event.kind == "meta" and _META_HIGHLIGHT_RE.search(event.text or "")
+        if is_compaction_event(event)
+        or (event.kind == "meta" and _META_HIGHLIGHT_RE.search(event.text or ""))
     )
-    shown_highlights, meta_gap = _head_tail(highlights, None if full else 6)
+    if compact and len(highlights) > 2:
+        shown_highlights = highlights[-2:]
+        meta_gap = len(highlights) - 2
+    else:
+        shown_highlights, meta_gap = _head_tail(highlights, None if full else 6)
+    if compact and meta_gap:
+        output.append(
+            f"- …（更早的 {meta_gap} 条历史摘要已省略；可用 `ahub show {source} {heading_id} --checkpoint` 查看最新完整压缩摘要）"
+        )
     for event in shown_highlights:
         output.append(
             f"- （{ref_text(event.ref)}）[摘要] {_truncate(event.text, 1000, full=full)}"
         )
-    if meta_gap:
+    if not compact and meta_gap:
         output.append(f"- …（中间省略 {meta_gap} 条重复/历史摘要）")
 
     narrative_kinds = {"assistant"}
@@ -683,3 +707,261 @@ def build_digest(
     output.append("")
 
     return "\n".join(output)
+
+
+def build_checkpoint_summary(
+    *,
+    source: str,
+    session_id: str,
+    title: str,
+    date: str,
+    events: list[Event],
+    model: str | None = None,
+    cwd: str | None = None,
+    thread_id: str | None = None,
+    all_checkpoints: bool = False,
+    with_tail: bool = False,
+    with_tools: bool = False,
+    full: bool = False,
+    unsafe_raw: bool = False,
+    include_reasoning: bool = False,
+    display_id: str | None = None,
+) -> tuple[str, bool]:
+    """只读提取会话压缩摘要（compact/checkpoint）视图，可选附带压缩点后增量尾部。
+
+    返回 ``(rendered_markdown, has_checkpoints)``。
+    当会话没有任何可读压缩摘要时，绝不静默倾倒全量日志，而是返回明确提示与改用常规
+    ``ahub show`` 的引导命令。
+    """
+
+    redact.reset_counter()
+    safe_events = _redact_events_copy(events, unsafe_raw=unsafe_raw)
+    if unsafe_raw:
+        safe_title, safe_model, safe_cwd = title, model, cwd
+    else:
+        safe_title = redact.redact(title)
+        safe_model = redact.redact(model or "") or None
+        safe_cwd = redact.redact(cwd or "") or None
+
+    heading_id = _short_heading_id(session_id, display_id)
+    # 收集全部带可读正文的压缩节点；相同正文连续/重复出现时保留较晚一条（使 tail 起点准确）。
+    raw_cps: list[tuple[int, Event, str]] = []
+    for idx, event in enumerate(safe_events):
+        if not is_compaction_event(event):
+            continue
+        body = _strip_compaction_prefix(event.text or "")
+        if not body:
+            continue
+        raw_cps.append((idx, event, body))
+
+    deduped_rev: list[tuple[int, Event, str]] = []
+    seen_bodies: set[str] = set()
+    for item in reversed(raw_cps):
+        if item[2] in seen_bodies:
+            continue
+        seen_bodies.add(item[2])
+        deduped_rev.append(item)
+    checkpoints = list(reversed(deduped_rev))
+
+    if not checkpoints:
+        encrypted_count = sum(
+            event.subtype == "compaction_encrypted" for event in safe_events
+        )
+        boundary_count = sum(
+            event.subtype == "compaction_boundary" for event in safe_events
+        )
+        user_turns = sum(event.kind == "user" for event in safe_events)
+        tool_calls = sum(event.kind == "tool_call" for event in safe_events)
+        show_cmd = f"ahub show {source} {heading_id}"
+        if encrypted_count:
+            notice = (
+                f"（该会话检测到 {encrypted_count} 个压缩节点，但仅包含服务端加密压缩内容、"
+                f"无可读明文摘要：{source} {heading_id}；共 {user_turns} 轮用户对话 / "
+                f"{tool_calls} 次工具调用。请改用常规视图：`{show_cmd}`）"
+            )
+        elif boundary_count:
+            notice = (
+                f"（该会话检测到 {boundary_count} 个压缩边界标记，但源日志未保存可读摘要正文："
+                f"{source} {heading_id}；共 {user_turns} 轮用户对话 / {tool_calls} 次工具调用。"
+                f"请改用常规视图：`{show_cmd}`）"
+            )
+        else:
+            notice = (
+                f"（该会话无 compact/checkpoint 压缩摘要记录：{source} {heading_id}；"
+                f"共 {user_turns} 轮用户对话 / {tool_calls} 次工具调用。"
+                f"请改用常规视图：`{show_cmd}`）"
+            )
+        return notice, False
+
+    last_idx = checkpoints[-1][0]
+    tail_events = safe_events[last_idx + 1 :]
+    tail_users = [event for event in tail_events if event.kind == "user"]
+    tail_assistants = [event for event in tail_events if event.kind == "assistant"]
+    tail_calls = [event for event in tail_events if event.kind == "tool_call"]
+    tail_results = [event for event in tail_events if event.kind == "tool_result"]
+    selected = checkpoints if all_checkpoints else [checkpoints[-1]]
+
+    frontmatter = [
+        "---",
+        "schema_version: 2",
+        'mode: "checkpoint"',
+        f"source: {_yaml_scalar(source)}",
+        f"session_id: {_yaml_scalar(session_id)}",
+    ]
+    if thread_id:
+        frontmatter.append(f"thread_id: {_yaml_scalar(thread_id)}")
+        frontmatter.append(f"resume_uri: {_yaml_scalar('codex://threads/' + thread_id)}")
+    frontmatter.extend(
+        [
+            f"title: {_yaml_scalar(safe_title or '(无)')}",
+            f"date: {_yaml_scalar(date)}",
+        ]
+    )
+    if safe_model:
+        frontmatter.append(f"model: {_yaml_scalar(safe_model)}")
+    if safe_cwd:
+        frontmatter.append(f"cwd: {_yaml_scalar(safe_cwd)}")
+    frontmatter.extend(
+        [
+            f"checkpoints_total: {len(checkpoints)}",
+            f"checkpoints_shown: {len(selected)}",
+            f"tail_user_turns: {len(tail_users)}",
+            f"tail_assistant_turns: {len(tail_assistants)}",
+            f"tail_tool_calls: {len(tail_calls)}",
+            f"tail_included: {'true' if with_tail else 'false'}",
+            f"redacted: {'false' if unsafe_raw else 'true'}",
+            "---",
+            "",
+        ]
+    )
+
+    output = ["\n".join(frontmatter), f"# checkpoint · {source} · {heading_id}", ""]
+    total = len(checkpoints)
+    for ordinal, (_, event, body) in enumerate(selected, 1):
+        index_num = ordinal if all_checkpoints else total
+        meta_bits = [ref_text(event.ref)]
+        if event.ts:
+            meta_bits.append(event.ts)
+        meta_tag = " · ".join(meta_bits)
+        if all_checkpoints:
+            heading = f"## 压缩摘要 #{index_num} / {total}（{meta_tag}）"
+        else:
+            heading = f"## 最新压缩摘要（第 {index_num} / {total} 次 · {meta_tag}）"
+        output.append(heading)
+        output.append(body)
+        output.append("")
+
+    if with_tail:
+        output.append("## 压缩点之后的新增进展")
+        tail_dialogue_kinds = {"user", "assistant"}
+        if include_reasoning:
+            tail_dialogue_kinds.add("thinking")
+        tail_dialogues = [
+            event for event in tail_events if event.kind in tail_dialogue_kinds
+        ]
+        if not tail_dialogues and not tail_calls and not tail_results:
+            output.append("- （最新压缩点之后无新增对话或工具调用）")
+        else:
+            if tail_dialogues:
+                shown_tail, tail_gap = (
+                    (tail_dialogues, 0)
+                    if full or len(tail_dialogues) <= 20
+                    else (tail_dialogues[-20:], len(tail_dialogues) - 20)
+                )
+                if tail_gap:
+                    output.append(
+                        f"- …（压缩点之后更早的 {tail_gap} 条对话已省略，加 --full 查看全部）"
+                    )
+                role_labels = {
+                    "user": "用户",
+                    "assistant": "助手",
+                    "thinking": "思考",
+                }
+                for event in shown_tail:
+                    limit = 500 if event.kind == "thinking" else (
+                        2000 if event.kind == "user" else 4000
+                    )
+                    output.append(
+                        f"- （{ref_text(event.ref)}）[{role_labels[event.kind]}] "
+                        f"{_truncate(event.text, limit, full=full)}"
+                    )
+            if tail_calls or tail_results:
+                if with_tools:
+                    for event in tail_calls:
+                        output.append(
+                            f"- （{ref_text(event.ref)}）[工具] {_TICK}{event.tool}{_TICK} "
+                            f"{_truncate(event.args, 300, full=full)}"
+                        )
+                    for event in tail_results:
+                        failed = (event.status or "").lower() in _FAILED_STATUS
+                        marker = "[失败结果] " if failed else "[结果] "
+                        output.append(
+                            f"- （{ref_text(event.ref)}）{marker}"
+                            f"{_truncate(event.text, 800, full=full)}"
+                        )
+                else:
+                    if tail_calls:
+                        by_tool = Counter(event.tool or "?" for event in tail_calls)
+                        summary = ", ".join(
+                            f"{tool}×{count}" for tool, count in by_tool.most_common(8)
+                        )
+                        output.append(
+                            f"- 压缩后工具调用：共 {len(tail_calls)} 次（{summary}；加 --with-tools 展开）"
+                        )
+                    failed_tail_calls = [
+                        event
+                        for event in tail_calls
+                        if (event.status or "").lower() in _FAILED_STATUS
+                    ]
+                    failed_tail_results = [
+                        event
+                        for event in tail_results
+                        if (event.status or "").lower() in _FAILED_STATUS
+                    ]
+                    for event in failed_tail_calls[:5]:
+                        output.append(
+                            f"- （{ref_text(event.ref)}）[失败] {_TICK}{event.tool}{_TICK} "
+                            f"{_truncate(event.args, 300, full=False)}"
+                        )
+                    for event in failed_tail_results[:5]:
+                        output.append(
+                            f"- （{ref_text(event.ref)}）[失败结果] "
+                            f"{_truncate(event.text, 600, full=False)}"
+                        )
+            tail_files = extract_file_refs(
+                tail_events, include_reasoning=include_reasoning
+            )
+            if tail_files:
+                marks = {"edit": "✎", "read": "◉", "mention": "·"}
+                shown_tail_files = tail_files if full else tail_files[:20]
+                file_items = ", ".join(
+                    f"{marks[f.action]}{_TICK}{f.path}{_TICK}" for f in shown_tail_files
+                )
+                extra = (
+                    f"（另有 {len(tail_files) - len(shown_tail_files)} 个）"
+                    if len(tail_files) > len(shown_tail_files)
+                    else ""
+                )
+                output.append(f"- 压缩后涉及文件：{file_items}{extra}")
+        output.append("")
+    else:
+        if tail_users or tail_assistants or tail_calls:
+            output.append(
+                f"> 提示：最新压缩点之后还有 {len(tail_users)} 轮用户对话、"
+                f"{len(tail_assistants)} 条助手回复、{len(tail_calls)} 次工具调用；"
+                f"加 `--with-tail` 附带压缩后增量。"
+            )
+            output.append("")
+        else:
+            output.append("> 最新压缩点之后无新增对话，可直接按以上摘要续接。")
+            output.append("")
+
+    footer_bits = [f"复核：`ahub source {source} {heading_id} <ref>`"]
+    if not all_checkpoints and total > 1:
+        footer_bits.append(f"共 {total} 条压缩节点，加 `--all-checkpoints` 查看全部")
+    if not unsafe_raw:
+        footer_bits.append(f"默认脱敏命中 {redact.last_hits()} 处")
+    output.append("- " + "；".join(footer_bits) + "。")
+    output.append("")
+
+    return "\n".join(output), True

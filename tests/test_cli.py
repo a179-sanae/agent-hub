@@ -1171,5 +1171,81 @@ class GrepTests(unittest.TestCase):
             self.assertIs(json.loads(out_ver.getvalue())["ok"], False)
 
 
+class ShowCheckpointCliTests(unittest.TestCase):
+    def test_show_checkpoint_flags_budget_and_source_subtype(self):
+        parser = hub.build_parser()
+        parsed = parser.parse_args(
+            ["show", "67d30d15", "--compact-summary", "--with-tail", "--max-chars", "400"]
+        )
+        self.assertTrue(parsed.checkpoint)
+        self.assertTrue(parsed.with_tail)
+        self.assertEqual(parsed.max_chars, 400)
+
+        events = [
+            Event(
+                "meta",
+                "CHECKPOINT 截断摘要：\nFirst summary",
+                ref=SourceRef(line=10, step="9"),
+                subtype="compaction",
+            ),
+            Event(
+                "meta",
+                "CHECKPOINT 截断摘要：\nSecond latest summary " + ("Q" * 600),
+                ref=SourceRef(line=20, step="19"),
+                subtype="compaction",
+            ),
+            Event("user", "Post compact turn", ref=SourceRef(line=21)),
+        ]
+        sess = SessionInfo(
+            "67d30d15-643e-4b60-85f2-88be1035b9a9",
+            Path("transcript_full.jsonl"),
+            date="2026-12-27",
+            title="demo",
+        )
+
+        # --checkpoint with --max-chars caps output cleanly
+        out = io.StringIO()
+        err = io.StringIO()
+        with patch.object(
+            hub,
+            "_resolve_session_events",
+            return_value=("antigravity", SimpleNamespace(), sess, events),
+        ), redirect_stdout(out), redirect_stderr(err):
+            rc = hub.cmd_show(
+                parser.parse_args(["show", "67d30d15", "--checkpoint", "--max-chars", "500"])
+            )
+        self.assertEqual(rc, 0)
+        rendered = out.getvalue()
+        self.assertIn('mode: "checkpoint"', rendered)
+        self.assertIn("已按预算截断", rendered)
+        self.assertNotIn("First summary", rendered)
+
+        # --all-checkpoints alone implicitly enables checkpoint mode
+        out_all = io.StringIO()
+        with patch.object(
+            hub,
+            "_resolve_session_events",
+            return_value=("antigravity", SimpleNamespace(), sess, events),
+        ), redirect_stdout(out_all), redirect_stderr(io.StringIO()):
+            rc_all = hub.cmd_show(parser.parse_args(["show", "67d30d15", "--all-checkpoints"]))
+        self.assertEqual(rc_all, 0)
+        self.assertIn("First summary", out_all.getvalue())
+        self.assertIn("Second latest summary", out_all.getvalue())
+
+        # ahub source exposes subtype in JSON and text header
+        out_src = io.StringIO()
+        with patch.object(
+            hub,
+            "_resolve_session_events",
+            return_value=("antigravity", SimpleNamespace(), sess, events),
+        ), redirect_stdout(out_src), redirect_stderr(io.StringIO()):
+            rc_src = hub.cmd_source(
+                parser.parse_args(["source", "67d30d15", "line=20", "--json"])
+            )
+        self.assertEqual(rc_src, 0)
+        src_data = json.loads(out_src.getvalue())
+        self.assertEqual(src_data[0]["subtype"], "compaction")
+
+
 if __name__ == "__main__":
     unittest.main()

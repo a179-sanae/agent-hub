@@ -282,6 +282,17 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             role = d.get("role")
             raw_text, extras = _content_text(d.get("content"))
             extra_note = f"（另含 {extras} 个非文本块）" if extras else ""
+            if bool(d.get("isCompactSummary")) and raw_text:
+                events.append(
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + raw_text,
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+                continue
             if role == "user":
                 if not raw_text and not extra_note:
                     continue
@@ -383,6 +394,33 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     ts=ts,
                 )
             )
+        elif t == "compaction":
+            raw_summary = d.get("summary") or d.get("text")
+            summary_text = (
+                raw_summary.strip()
+                if isinstance(raw_summary, str)
+                else _content_text(d.get("content"))[0]
+            )
+            if summary_text:
+                events.append(
+                    Event(
+                        "meta",
+                        "压缩摘要：\n" + summary_text,
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction",
+                    )
+                )
+            else:
+                events.append(
+                    Event(
+                        "meta",
+                        "compaction_boundary",
+                        ref=ref,
+                        ts=ts,
+                        subtype="compaction_boundary",
+                    )
+                )
         else:
             events.append(Event("meta", f"{t}: {str(d)[:120]}", ref=ref, ts=ts))
     return events

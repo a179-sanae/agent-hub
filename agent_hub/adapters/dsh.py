@@ -382,6 +382,45 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                 else:
                     res_text = str(content or "")
                 events.append(Event("tool_result", text=res_text, ref=ref, ts=ts))
+            elif t == "compaction/summary":
+                data = d.get("data")
+                raw_summary = data.get("summary") if isinstance(data, dict) else None
+                if isinstance(raw_summary, str):
+                    summary_text = raw_summary.strip()
+                elif isinstance(raw_summary, list):
+                    parts = []
+                    for item in raw_summary:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            parts.append(item["text"])
+                        elif isinstance(item, str):
+                            parts.append(item)
+                    summary_text = "\n".join(parts).strip()
+                else:
+                    summary_text = ""
+                if summary_text:
+                    events.append(
+                        Event(
+                            "meta",
+                            "压缩摘要：\n" + summary_text,
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction",
+                        )
+                    )
+                else:
+                    events.append(
+                        Event(
+                            "meta",
+                            "compaction/summary（无正文）",
+                            ref=ref,
+                            ts=ts,
+                            subtype="compaction_boundary",
+                        )
+                    )
+            elif t in ("compaction/start", "compaction/end"):
+                events.append(
+                    Event("meta", f"{t}", ref=ref, ts=ts, subtype="compaction_boundary")
+                )
             else:
                 # 其它控制/状态事件作为简短 meta 保留行号引用
                 events.append(Event("meta", f"{t}", ref=ref, ts=ts))
