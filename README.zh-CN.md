@@ -28,10 +28,10 @@
 
 ```bash
 # 用 uv 安装全局命令（推荐）
-uv tool install "git+https://github.com/a179-sanae/agent-hub.git[zstd]"
+uv tool install "agent-hub[zstd] @ git+https://github.com/a179-sanae/agent-hub.git"
 
 # 或者用 pip 安装
-pip install "git+https://github.com/a179-sanae/agent-hub.git[zstd]"
+pip install "agent-hub[zstd] @ git+https://github.com/a179-sanae/agent-hub.git"
 
 # 本地拉源码开发安装
 git clone https://github.com/a179-sanae/agent-hub.git
@@ -86,18 +86,18 @@ ahub source 01a06eed "line=42"
 
 | 命令 | 作用 |
 | :--- | :--- |
-| `list [agent]` | 按最后活跃时间倒序列会话，支持 `--query` / `--cwd` / `--since` / `--until` / `--all` / `--compact` / `--max-chars` / `--max-tokens` / `--json` |
-| `grep query [agent]` | 并行搜会话正文，支持 `--text-only` / `--role` / `--and` / `--or` / `-e/--regex` / `--exclude` / `--compact` / `--max-tokens` / `--no-prefilter` / `--json` |
-| `show [agent] id` | 输出精简接手视图（目标、近期结论、文件清单、工具次数与失败项）；`--with-tools` 展开全部工具记录，`--full` 关闭截断 |
-| `digest [agent] id` | 把摘要落盘到 `digests/` 作为本地缓存 |
-| `files [agent] id` | 提取会话涉及的文件清单，`--actions` 标注 `edit` / `read` / `mention` 及置信度 |
-| `source [agent] id ref` | 按精确出处回查单条事件（JSONL 用 `line=N`，SQLite/FTS 用 `part=<id>`） |
-| `handoff [agent] id` | 在 `handoff/drafts/` 生成交接单草稿，内嵌带 SHA256 校验的脱敏摘要（默认不覆盖已有草稿，需 `--force`） |
-| `verify path` | 校验交接单里的摘要哈希、敏感词残留，以及所有 `session:` 引用是否真实命中源会话 |
+| `list [agent]` | 按最后活跃时间倒序列会话，支持 `-n/--limit` / `--query` / `--cwd` / `--since` / `--until` / `--all` / `--compact` / `--max-chars` / `--max-tokens` / `--json` / `--unsafe-raw` |
+| `grep query [agent]` | 并行搜会话正文，支持 `--text-only` / `--role` / `--and` / `--or` / `-e/--regex` / `--exclude` / `-n/--limit` / `--max-hits` / `--context` / `--cwd` / `--since` / `--until` / `--all` / `--include-reasoning` / `--no-prefilter` / `--compact` / `--max-chars` / `--max-tokens` / `--json` / `--unsafe-raw` |
+| `show [agent] id` | 输出精简接手视图（目标、近期结论、文件清单、工具次数与失败项），支持 `--with-tools` / `--compact` / `--full` / `--include-reasoning` / `--unsafe-raw` / `--max-chars` / `--max-tokens` |
+| `digest [agent] id` | 把摘要落盘到 `digests/` 作为本地缓存，支持 `--full` / `--include-reasoning` / `--unsafe-raw` |
+| `files [agent] id` | 提取会话涉及的文件清单，`--actions` 标注 `edit` / `read` / `mention` 及置信度；支持 `--include-reasoning` / `--unsafe-raw` / `--json` |
+| `source [agent] id ref...` | 按精确出处回查单条事件（JSONL 用 `line=N`，SQLite/FTS 用 `part=<id>`），支持 `--include-reasoning` / `--unsafe-raw` / `--max-chars` / `--max-tokens` / `--json` |
+| `handoff [agent] id` | 在 `handoff/drafts/` 生成交接单草稿，内嵌带 SHA256 校验的脱敏摘要；支持 `-o/--out` / `--goal` / `--force`（覆盖已有草稿）/ `--full` / `--include-reasoning` |
+| `verify path` | 校验交接单里的摘要哈希、敏感词残留，以及所有 `session:` 引用是否真实命中源会话；支持 `--json` |
 | `finalize path` | 校验通过且没有待填项和未勾选证据后，标记为 `final` 并移入 `handoff/` |
-| `doctor [agent] --live` | 检查本地数据源、解析最近一条会话、校验无未知引用（`ref=?`），并检查 Skill 同步状态 |
+| `doctor [agent]` | 检查本地数据源与 Skill 同步状态；加 `--live` 解析最近一条会话并校验无未知引用（`ref=?`），支持 `--json` |
 
-通过 `pip` / `uv` 安装到全局后，`digests/` 和 `handoff/` 默认写到 `~/.agent-hub`（可用 `AGENT_HUB_HOME` 覆盖）；在源码仓库内直接运行时，写到仓库自身的 `digests/` 和 `handoff/`。
+全局支持 `--version` 查看当前版本号。通过 `pip` / `uv` 安装到全局后，`digests/` 和 `handoff/` 默认写到 `~/.agent-hub`（可用 `AGENT_HUB_HOME` 覆盖）；在源码仓库内直接运行时，写到仓库自身的 `digests/` 和 `handoff/`。
 
 ## 安全默认项
 

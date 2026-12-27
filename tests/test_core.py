@@ -1,10 +1,18 @@
+import io
 import json
 import os
+import sqlite3
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
-from agent_hub.core import redact
+from agent_hub import cli as hub
+from agent_hub import sync_skill
+from agent_hub.core import redact, registry, sqlgrep, zstd_util
 from agent_hub.core.digest import build_digest, extract_file_refs
 from agent_hub.core.events import Event, SourceRef, ref_matches, ref_text
 from agent_hub.core.registry import PKG_ROOT, REPO_ROOT, agent_dir, workspace_root
@@ -134,6 +142,61 @@ class FileExtractionTests(unittest.TestCase):
 
 
 
+    def test_suffix_collapse_preserves_stronger_edit_action(self):
+        events = [
+            Event("assistant", text="reviewed F:/workspace/proj/app.py", ref=SourceRef(line=1)),
+            Event(
+                "tool_call",
+                tool="write",
+                args=json.dumps({"path": "app.py"}),
+                ref=SourceRef(line=2),
+            ),
+        ]
+        refs = extract_file_refs(events)
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(refs[0].path, "F:/workspace/proj/app.py")
+        self.assertEqual(refs[0].action, "edit")
+        self.assertEqual(refs[0].confidence, "high")
+        self.assertEqual(refs[0].source_ref, "line=2")
+
+    def test_posix_paths_known_basenames_line_anchors_and_multi_occurrence_shell(self):
+        events = [
+            Event(
+                "assistant",
+                text=(
+                    "see /etc/nginx/nginx.conf#L10-L20 and "
+                    "file://localhost/F:/workspace/demo/Makefile#L5 and "
+                    "Dockerfile and c:\\workspace\\demo\\app.py and C:/workspace/demo/app.py"
+                ),
+                ref=SourceRef(line=1),
+            ),
+            Event(
+                "tool_call",
+                tool="bash",
+                args=json.dumps(
+                    {
+                        "cmd": (
+                            "cat /tmp/a.txt && echo hi > /tmp/a.txt && "
+                            "cat /tmp/in.txt | tee /tmp/out.log"
+                        )
+                    }
+                ),
+                ref=SourceRef(line=2),
+            ),
+        ]
+        refs = {ref.path: ref for ref in extract_file_refs(events)}
+        self.assertEqual(refs["/etc/nginx/nginx.conf"].action, "mention")
+        self.assertEqual(refs["F:/workspace/demo/Makefile"].action, "mention")
+        self.assertEqual(refs["Dockerfile"].action, "mention")
+        self.assertEqual(
+            [p for p in refs if p.casefold() == "c:/workspace/demo/app.py"],
+            ["c:/workspace/demo/app.py"],
+        )
+        self.assertEqual(refs["/tmp/a.txt"].action, "edit")
+        self.assertEqual(refs["/tmp/in.txt"].action, "read")
+        self.assertEqual(refs["/tmp/out.log"].action, "edit")
+
+
 class RedactTests(unittest.TestCase):
     def test_url_credentials_and_json_basic_auth_redacted(self):
         text = (
@@ -153,9 +216,110 @@ class RedactTests(unittest.TestCase):
             + "A" * 2000
             + "\n-----END RSA PRIVATE KEY-----"
         )
-        truncated = redact.redact(pem)[:400]
-        self.assertNotIn("AAAA", truncated)
-        self.assertIn("REDACTED", truncated)
+        truncated_snippet = hub._snippet(pem, 200)
+        self.assertNotIn("AAAA", truncated_snippet)
+        self.assertIn("REDACTED", truncated_snippet)
+
+        grep_snip = hub._grep_snippet(pem, "PRIVATE", 40, unsafe_raw=False)
+        self.assertNotIn("AAAA", grep_snip)
+        self.assertIn("REDACTED", grep_snip)
+
+        digest = build_digest(
+            source="pi",
+            session_id="session-pem",
+            title="pem",
+            date="2026-12-01",
+            events=[Event("assistant", pem, ref=SourceRef(line=1))],
+        )
+        self.assertNotIn("AAAA", digest)
+        self.assertIn("REDACTED", digest)
+
+    def test_redact_bypasses_modern_tokens_false_positives_and_linear_perf(self):
+        samples = [
+            'curl -H "Authorization: Basic dXNlcjpwYXNzd29yZA==" -H "Cookie: sid=topsecret999" https://api.test',
+            r'{\"api_key\":\"super_secret_json_val\"}',
+            'MY_SECRET_TOKEN="value with spaces inside"',
+            "https://alice:p@ssw0rd@git.example.com/repo.git",
+            "github_pat_11ABCDEF0123456789_abcdef0123456789",
+            "gho_1234567890abcdefghijklmnop",
+            "ASIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abcdef123456",
+            "sk_live_1234567890abcdef1234",
+            "glpat-1234567890abcdefghij",
+            "hf_1234567890abcdefghijklmnop",
+            "npm_1234567890abcdefghijklmnop",
+            "ya29.a0AfH6SMBx1234567890abcdef",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nsecretpgpbody1234567890\n-----END PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "B" * 64,
+            "cli --password mypassvalue --token mytokenvalue",
+            "curl -u admin:hunter2 https://example.com",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/2026/us-east-1/s3/aws4_request",
+        ]
+        for raw in samples:
+            safe = redact.redact(raw)
+            self.assertIn("███", safe, msg=f"failed to redact: {raw}")
+            for leak in (
+                "dXNlcjpwYXNzd29yZA",
+                "topsecret999",
+                "super_secret_json_val",
+                "value with spaces inside",
+                "p@ssw0rd",
+                "11ABCDEF0123456789",
+                "hunter2",
+                "secretpgpbody1234567890",
+                "BBBBBBBB",
+                "mypassvalue",
+                "mytokenvalue",
+            ):
+                self.assertNotIn(leak, safe)
+
+        # False-positive regressions
+        benign = (
+            "pwd=/home/alice MAX_TOKENS=4096 PROMPT_TOKENS=120 COMPLETION_TOKENS=80 "
+            "TOKEN_COUNT=200 https://example.com/search?email=alice@example.com "
+            'url="https://example.com/x?token=sec12345" (https://example.com/y?sig=sig12345)'
+        )
+        safe_benign = redact.redact(benign)
+        self.assertIn("pwd=/home/alice", safe_benign)
+        self.assertIn("MAX_TOKENS=4096", safe_benign)
+        self.assertIn("PROMPT_TOKENS=120", safe_benign)
+        self.assertIn("COMPLETION_TOKENS=80", safe_benign)
+        self.assertIn("TOKEN_COUNT=200", safe_benign)
+        self.assertIn("?email=alice@example.com", safe_benign)
+        self.assertIn('url="https://example.com/x?token=███"', safe_benign)
+        self.assertIn("(https://example.com/y?sig=███)", safe_benign)
+
+        # Linear-time ReDoS regression guard
+        stress = (
+            "-----BEGIN RSA PRIVATE KEY-----\n" * 400
+            + ("A" * 5000 + " ") * 4
+            + "VAR_" * 5000
+            + "=plain"
+        )
+        t0 = time.perf_counter()
+        redact.redact(stress)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5)
+
+    def test_redact_counter_is_thread_local(self):
+        results: list[int] = []
+
+        def worker(count: int):
+            redact.reset_counter()
+            for _ in range(count):
+                redact.redact("api_key=abcdefghijklmnop")
+            results.append(redact.last_hits())
+
+        threads = [
+            threading.Thread(target=worker, args=(2,)),
+            threading.Thread(target=worker, args=(5,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(results), [2, 5])
 
     def test_thinking_file_refs_excluded_by_default(self):
         events = [
@@ -166,7 +330,11 @@ class RedactTests(unittest.TestCase):
             )
         ]
         self.assertEqual(extract_file_refs(events), [])
-        self.assertTrue(extract_file_refs(events, include_reasoning=True))
+        refs = extract_file_refs(events, include_reasoning=True)
+        self.assertEqual(len(refs), 1)
+        self.assertEqual(refs[0].path, "F:/workspace/secret.py")
+        self.assertEqual(refs[0].action, "mention")
+        self.assertEqual(refs[0].confidence, "low")
 
     def test_failed_tool_call_downgraded_to_mention(self):
         events = [
@@ -401,11 +569,140 @@ class ReferenceAndResolveTests(unittest.TestCase):
             self.assertIs(merged[0], sessions[2])
 
 
+    def test_exact_match_wins_over_longer_prefix_collision(self):
+        sessions = [
+            SessionInfo("abc12345", Path("a")),
+            SessionInfo("abc12345-extra", Path("b")),
+        ]
+        self.assertIs(resolve_session(sessions, "pi", "abc12345"), sessions[0])
+
+    def test_dedupe_by_id_prefers_active_and_newer_updated_at(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            active = root / "sessions" / "a.jsonl"
+            archived = root / "archived_sessions" / "a.jsonl"
+            active.parent.mkdir()
+            archived.parent.mkdir()
+            active.write_text("{}", encoding="utf-8")
+            archived.write_text("{}", encoding="utf-8")
+            # Archived file has newer mtime, but active should still win
+            os.utime(active, (1_000, 1_000))
+            os.utime(archived, (2_000, 2_000))
+            s_active = SessionInfo("sid-1", active, updated_at="2026-09-05T10:00:00Z")
+            s_arch = SessionInfo("sid-1", archived, updated_at="2026-09-05T10:00:00Z")
+            merged, dup = dedupe_by_id([s_arch, s_active])
+            self.assertEqual(dup, 1)
+            self.assertIs(merged[0], s_active)
+
+
+class SqlGrepAndZstdTests(unittest.TestCase):
+    def test_open_sqlite_ro_handles_hash_percent_wal_and_missing_safely(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # 1. Path with '#' and '%20' must not create ghost files or fail
+            tricky_dir = root / "proj#1" / "dir%20a"
+            tricky_dir.mkdir(parents=True)
+            db = tricky_dir / "test.db"
+            con = sqlite3.connect(db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE t (id TEXT, body TEXT)")
+            con.execute("INSERT INTO t VALUES ('s1', 'hello world')")
+            con.commit()
+            con.close()
+
+            # Cleanly closed WAL DB should have no -wal/-shm side effects when opened RO
+            self.assertFalse(Path(f"{db}-wal").exists())
+            self.assertFalse(Path(f"{db}-shm").exists())
+            ro = sqlgrep.open_sqlite_ro(db)
+            try:
+                rows = ro.execute("SELECT id FROM t").fetchall()
+                self.assertEqual(rows, [("s1",)])
+            finally:
+                ro.close()
+            self.assertFalse((root / "proj").exists())
+            self.assertFalse(Path(f"{db}-wal").exists())
+            self.assertFalse(Path(f"{db}-shm").exists())
+
+            # 2. Live WAL DB (writer open) remains readable without write side effects
+            writer = sqlite3.connect(db)
+            writer.execute("INSERT INTO t VALUES ('s2', 'live wal row')")
+            writer.commit()
+            try:
+                ro2 = sqlgrep.open_sqlite_ro(db)
+                try:
+                    ids = {r[0] for r in ro2.execute("SELECT id FROM t").fetchall()}
+                    self.assertEqual(ids, {"s1", "s2"})
+                    with self.assertRaises(sqlite3.OperationalError):
+                        ro2.execute("INSERT INTO t VALUES ('s3', 'nope')")
+                finally:
+                    ro2.close()
+            finally:
+                writer.close()
+
+            # 3. Missing DB raises OperationalError without creating file
+            missing = tricky_dir / "missing.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlgrep.open_sqlite_ro(missing)
+            self.assertFalse(missing.exists())
+
+            # 4. Empty needles/sources return empty set; corrupt DB returns None
+            self.assertEqual(sqlgrep.candidate_ids(db, [("id", "t", ("body",))], []), set())
+            self.assertEqual(sqlgrep.candidate_ids(db, [], ["hello"]), set())
+            corrupt = root / "corrupt.db"
+            corrupt.write_bytes(b"not-a-sqlite-database")
+            self.assertIsNone(sqlgrep.candidate_ids(corrupt, [("id", "t", ("body",))], ["hello"]))
+
+    def test_zstd_chunk_overlap_multiframe_truncated_and_missing_fallback(self):
+        if not zstd_util.has_zstd():
+            self.skipTest("需要 zstandard 或 Python 3.14 compression.zstd")
+
+        def _compress(payload: bytes) -> bytes:
+            if zstd_util._zstandard is not None:
+                return zstd_util._zstandard.ZstdCompressor().compress(payload)
+            return zstd_util._stdlib_zstd.compress(payload)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Chunk boundary overlap test (needle spans chunk_size=32 boundary)
+            p_overlap = root / "overlap.jsonl.zst"
+            p_overlap.write_bytes(_compress(b"x" * 28 + b"BOUNDARY_HIT" + b"y" * 20))
+            self.assertTrue(
+                zstd_util.grep_zstd_chunks(p_overlap, [b"boundary_hit"], chunk_size=32)
+            )
+            self.assertFalse(
+                zstd_util.grep_zstd_chunks(p_overlap, [b"missing_token"], chunk_size=32)
+            )
+
+            # Multi-frame zstd stream
+            p_multi = root / "multi.jsonl.zst"
+            p_multi.write_bytes(_compress(b"frame_one\n") + _compress(b"frame_two\n"))
+            self.assertEqual(zstd_util.read_zstd_bytes(p_multi), b"frame_one\nframe_two\n")
+            self.assertTrue(zstd_util.grep_zstd_chunks(p_multi, [b"frame_two"]))
+
+            # Truncated zstd frame must raise EOFError (included in ZSTD_ERRORS)
+            full_frame = _compress(b"A" * 4096 + b"\n" + b"B" * 4096)
+            p_trunc = root / "trunc.jsonl.zst"
+            p_trunc.write_bytes(full_frame[:-4])
+            with self.assertRaises(EOFError):
+                zstd_util.read_zstd_bytes(p_trunc)
+            with self.assertRaises(EOFError):
+                zstd_util.grep_zstd_chunks(p_trunc, [b"never_found"])
+            with self.assertRaises(EOFError), zstd_util.open_text_maybe_zstd(p_trunc) as fh:
+                fh.read()
+            self.assertTrue(issubclass(EOFError, zstd_util.ZSTD_ERRORS))
+
+            # Missing zstandard backend gives double-quoted install hint
+            with patch.object(zstd_util, "_zstandard", None), patch.object(
+                zstd_util, "_stdlib_zstd", None
+            ):
+                self.assertFalse(zstd_util.has_zstd())
+                with self.assertRaises(RuntimeError) as ctx:
+                    zstd_util.read_zstd_bytes(p_overlap)
+                self.assertIn('"agent-hub[zstd]"', str(ctx.exception))
+
+
 class RegistryAndPackagingTests(unittest.TestCase):
     def test_agent_dir_env_override_and_platform_dirs(self):
-        from unittest.mock import patch
-        from agent_hub.core import registry
-
         with patch.dict(os.environ, {"AGENT_HUB_CODEX_DIR": "~/custom-codex"}, clear=False):
             self.assertEqual(agent_dir("codex"), Path("~/custom-codex").expanduser())
 
@@ -420,8 +717,6 @@ class RegistryAndPackagingTests(unittest.TestCase):
                 self.assertEqual(agent_dir("alma"), Path("~/.config/alma").expanduser())
 
     def test_workspace_root_env_override(self):
-        from unittest.mock import patch
-
         with patch.dict(os.environ, {"AGENT_HUB_HOME": "~/my-ahub-home"}, clear=False):
             self.assertEqual(workspace_root(), Path("~/my-ahub-home").expanduser())
 
@@ -431,6 +726,62 @@ class RegistryAndPackagingTests(unittest.TestCase):
         self.assertTrue(root_skill.is_file())
         self.assertTrue(pkg_skill.is_file())
         self.assertEqual(root_skill.read_bytes(), pkg_skill.read_bytes())
+
+    def test_pyproject_metadata_parses_with_setuptools(self):
+        try:
+            from setuptools.config.pyprojecttoml import read_configuration
+        except ImportError:
+            self.skipTest("需要 setuptools")
+        cfg = read_configuration(REPO_ROOT / "pyproject.toml")
+        self.assertEqual(cfg["project"]["name"], "agent-hub")
+        self.assertEqual(cfg["project"]["license"], {"file": "LICENSE"})
+
+    def test_sync_skill_install_tilde_dynamic_env_and_guards(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            dest = root / "skills" / "agent-hub" / "SKILL.md"
+            # Missing destination returns 1
+            with patch.dict(os.environ, {"AGENT_HUB_SKILL_PATH": str(dest)}, clear=False):
+                self.assertEqual(sync_skill.main([]), 1)
+                # --install copies byte-identically and subsequent check returns 0
+                self.assertEqual(sync_skill.main(["--install"]), 0)
+                self.assertEqual(sync_skill.main([]), 0)
+                self.assertEqual(dest.read_bytes(), (REPO_ROOT / "SKILL.md").read_bytes())
+
+            # Directory target is refused cleanly
+            dir_target = root / "as_dir"
+            dir_target.mkdir()
+            self.assertEqual(
+                sync_skill.main(["--install", "--destination", str(dir_target)]),
+                1,
+            )
+
+            # Tilde expansion on --destination
+            fake_home = root / "fakehome"
+            fake_home.mkdir()
+            with patch.dict(
+                os.environ,
+                {"HOME": str(fake_home), "USERPROFILE": str(fake_home)},
+                clear=False,
+            ):
+                rc = sync_skill.main(["--install", "--destination", "~/custom/SKILL.md"])
+                self.assertEqual(rc, 0)
+                self.assertTrue((fake_home / "custom" / "SKILL.md").is_file())
+
+            # Symlink pointing elsewhere is refused (when OS allows creating symlinks)
+            other = root / "other.md"
+            other.write_text("other", encoding="utf-8")
+            link = root / "link_skill.md"
+            try:
+                link.symlink_to(other)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                self.assertEqual(
+                    sync_skill.main(["--install", "--destination", str(link)]),
+                    1,
+                )
+                self.assertTrue(link.is_symlink())
 
 
 if __name__ == "__main__":

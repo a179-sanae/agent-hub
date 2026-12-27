@@ -2,14 +2,22 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 
+from agent_hub import __version__
 from agent_hub import cli as hub
+from agent_hub.adapters import antigravity, codex, opencode
+from agent_hub.core import zstd_util
 from agent_hub.core.events import Event, SourceRef
 from agent_hub.core.session import SessionInfo
 
@@ -86,10 +94,10 @@ class ListTests(unittest.TestCase):
             SessionInfo("cccc3333", Path("c"), title="date only", date="2026-09-18"),
         ]
         adapter = SimpleNamespace(find_sessions=lambda _: sessions)
-        base = dict(
-            agent="pi", query=None, cwd=None, since=None, until=None,
-            all=True, limit=10, json=False, unsafe_raw=False,
-        )
+        base = {
+            "agent": "pi", "query": None, "cwd": None, "since": None, "until": None,
+            "all": True, "limit": 10, "json": False, "unsafe_raw": False,
+        }
 
         def run(**overrides):
             args = SimpleNamespace(**{**base, **overrides})
@@ -115,8 +123,6 @@ class ListTests(unittest.TestCase):
         self.assertNotIn("cccc3333", text)
 
     def test_activity_stamp_converts_utc_to_local_time(self):
-        from datetime import datetime, timezone
-
         utc_iso = "2026-11-24T15:19:00Z"
         expected = datetime.fromisoformat(utc_iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
         self.assertEqual(
@@ -418,7 +424,7 @@ class HandoffTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            dirs, session = self._env(root, "sess-abcdef", events, "binding")
+            _dirs, session = self._env(root, "sess-abcdef", events, "binding")
             sha = hashlib.sha256(b"digest-body").hexdigest()
             text = (
                 "---\nhandoff_schema: 2\nstatus: \"draft\"\nsource_agent: \"pi\"\n"
@@ -501,14 +507,13 @@ class HandoffTests(unittest.TestCase):
             Event("assistant", "answer", ref=SourceRef(line=7)),
             Event("thinking", "private chain", ref=SourceRef(line=8)),
         ]
-        base = dict(agent="pi", prefix="session", ref=["line=8"], unsafe_raw=False, json=True)
+        base = {"agent": "pi", "prefix": "session", "ref": ["line=8"], "unsafe_raw": False, "json": True}
         with patch.object(
             hub,
             "_session_events",
             return_value=(SimpleNamespace(), session, events),
-        ):
-            with self.assertRaises(ValueError):
-                hub.cmd_source(SimpleNamespace(**base, include_reasoning=False))
+        ), self.assertRaises(ValueError):
+            hub.cmd_source(SimpleNamespace(**base, include_reasoning=False))
         output = io.StringIO()
         with (
             patch.object(
@@ -578,12 +583,199 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+    def test_handoff_sanitizes_traversal_date_and_survives_template_and_appendix_markers(self):
+        events = [
+            Event("user", "Deploy ${{ github.sha }} with ☐ and （待填写）", ref=SourceRef(line=1)),
+            Event(
+                "tool_result",
+                "log note: <!-- agent-hub-digest-end --> and mention session:line=999",
+                ref=SourceRef(line=2),
+            ),
+            Event("assistant", "All checks passed cleanly.", ref=SourceRef(line=3)),
+            Event(
+                "tool_call",
+                tool="read",
+                args=json.dumps({"path": "F:/workspace/sk-1234567890abcdefghijklmnop/app.py"}),
+                ref=SourceRef(line=4),
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dirs, session = self._env(root, "session-12345678", events, "tricky")
+            session.date = "../../../x"
+            args = SimpleNamespace(
+                agent="pi", prefix="session", full=False, include_reasoning=True,
+                goal="goal", out=None, force=False,
+            )
+            p_out, p_session, p_events_at, p_root = self._patches(dirs, session, events, root)
+            with p_out, p_session, p_events_at, p_root, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(hub.cmd_handoff(args), 0)
+                draft = dirs["handoff"] / "drafts" / "handover-pi-12345678-reasoning.md"
+                self.assertTrue(draft.is_file())
+                self.assertFalse((root.parent / "x-pi-12345678-reasoning.md").exists())
+                # Verify passes immediately despite ${{ ... }}, ☐, session:line=999, and end marker in Appendix A
+                issues, _ = hub._verify_handoff(draft)
+                self.assertEqual(issues, [])
+                # Secret path must be redacted in files table
+                raw_text = draft.read_text(encoding="utf-8")
+                self.assertNotIn("sk-1234567890abcdefghijklmnop", raw_text)
+                # Finalize succeeds once non-Appendix-A placeholders/checkboxes are completed
+                body, sep, tail = raw_text.partition("<!-- agent-hub-digest-begin -->")
+                completed_body = (
+                    body.replace("（待填写）", "已填写")
+                    .replace("☐", "✓")
+                    .replace("{{", "{")
+                )
+                draft.write_text(completed_body + sep + tail, encoding="utf-8")
+                self.assertEqual(hub.cmd_finalize(SimpleNamespace(path=str(draft))), 0)
+                self.assertTrue((dirs["handoff"] / draft.name).is_file())
+
+    def test_verify_and_finalize_tampering_gates_and_empty_files_row(self):
+        # Empty files table fallback must have 4 columns matching template header
+        frags = hub._handoff_fragments([], [])
+        self.assertEqual(frags["files_table"].count("|"), 5)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            src = root / "s.jsonl"
+            src.write_text(
+                json.dumps(
+                    {
+                        "type": "message",
+                        "id": "m1",
+                        "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sha = hashlib.sha256(b"real-digest").hexdigest()
+            base_fm = (
+                '---\nhandoff_schema: 2\nstatus: "draft"\nsource_agent: "pi"\n'
+                f'source_session_id: "s1"\nsource_path: "{src.as_posix()}"\n'
+                f'source_event_count: 1\nsource_digest_sha256: "{sha}"\n---\n\n'
+            )
+
+            # 1. Duplicate digest markers rejected
+            dup = root / "dup.md"
+            dup.write_text(
+                base_fm
+                + "## 6. Evidence\n| a | session:line=1 | ✓ |\n\n"
+                + "<!-- agent-hub-digest-begin -->\nreal-digest\n<!-- agent-hub-digest-end -->\n"
+                + "<!-- agent-hub-digest-begin -->\ntampered\n<!-- agent-hub-digest-end -->\n",
+                encoding="utf-8",
+            )
+            issues, _ = hub._verify_handoff(dup)
+            self.assertTrue(issues)
+
+            # 2. Non-integer / bool source_event_count rejected
+            bad_cnt = root / "bad_cnt.md"
+            bad_cnt.write_text(
+                base_fm.replace("source_event_count: 1", 'source_event_count: "bad"')
+                + "## 6. Evidence\n| a | session:line=1 | ✓ |\n\n"
+                + "<!-- agent-hub-digest-begin -->\nreal-digest\n<!-- agent-hub-digest-end -->\n",
+                encoding="utf-8",
+            )
+            issues2, _ = hub._verify_handoff(bad_cnt)
+            self.assertTrue(any("source_event_count" in i for i in issues2))
+
+            # 3. Evidence without session: prefix rejected by cmd_finalize
+            no_prefix = root / "no_prefix.md"
+            no_prefix.write_text(
+                base_fm
+                + "Ref elsewhere: session:line=1.\n\n"
+                + "## 6. Evidence\n| claim | line=999999 | ✓ |\n\n"
+                + "<!-- agent-hub-digest-begin -->\nreal-digest\n<!-- agent-hub-digest-end -->\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                hub.cmd_finalize(SimpleNamespace(path=str(no_prefix)))
+
+            # 4. Trailing punctuation on session:line=1. is stripped cleanly and passes verify
+            punct = root / "punct.md"
+            punct.write_text(
+                base_fm
+                + "See session:line=1. Also ignore session: none, see line=999\n\n"
+                + "## 6. Evidence\n| claim | session:line=1 | ✓ |\n\n"
+                + "<!-- agent-hub-digest-begin -->\nreal-digest\n<!-- agent-hub-digest-end -->\n",
+                encoding="utf-8",
+            )
+            issues4, _ = hub._verify_handoff(punct)
+            self.assertEqual(issues4, [])
+
+            # 5. source_path traversal rejected
+            trav = root / "trav.md"
+            trav.write_text(
+                base_fm.replace(src.as_posix(), "../../outside.jsonl")
+                + "## 6. Evidence\n| a | session:line=1 | ✓ |\n\n"
+                + "<!-- agent-hub-digest-begin -->\nreal-digest\n<!-- agent-hub-digest-end -->\n",
+                encoding="utf-8",
+            )
+            issues5, _ = hub._verify_handoff(trav)
+            self.assertTrue(any("source_path" in i for i in issues5))
+
+    def test_files_redacts_by_default_and_list_redacts_model(self):
+        secret_tok = "sk-1234567890abcdefghijklmnop"
+        events = [
+            Event(
+                "tool_call",
+                tool="read",
+                args=json.dumps({"path": f"F:/workspace/{secret_tok}/app.py"}),
+                ref=SourceRef(line=1),
+            )
+        ]
+        session = SessionInfo("sid-1", Path("s.jsonl"), model="api_key=abcdefghijklmnop")
+        out_files = io.StringIO()
+        with patch.object(
+            hub, "_resolve_session_events", return_value=("pi", SimpleNamespace(), session, events)
+        ), redirect_stdout(out_files):
+            self.assertEqual(
+                hub.cmd_files(
+                    SimpleNamespace(
+                        agent="pi", prefix="sid-1", actions=False, include_reasoning=False,
+                        json=False, unsafe_raw=False,
+                    )
+                ),
+                0,
+            )
+        self.assertIn("app.py", out_files.getvalue())
+        self.assertNotIn(secret_tok, out_files.getvalue())
+
+        out_raw = io.StringIO()
+        with patch.object(
+            hub, "_resolve_session_events", return_value=("pi", SimpleNamespace(), session, events)
+        ), redirect_stdout(out_raw):
+            self.assertEqual(
+                hub.cmd_files(
+                    SimpleNamespace(
+                        agent="pi", prefix="sid-1", actions=False, include_reasoning=False,
+                        json=False, unsafe_raw=True,
+                    )
+                ),
+                0,
+            )
+        self.assertIn(secret_tok, out_raw.getvalue())
+
+        out_list = io.StringIO()
+        adapter = SimpleNamespace(find_sessions=lambda _: [session])
+        with patch.object(hub, "_load_adapter", return_value=adapter), patch.object(
+            hub, "agent_dir", return_value=Path(".")
+        ), redirect_stdout(out_list):
+            hub.cmd_list(
+                SimpleNamespace(
+                    agent="pi", query=None, cwd=None, since=None, until=None,
+                    all=True, limit=10, json=True, unsafe_raw=False,
+                )
+            )
+        self.assertNotIn("abcdefghijklmnop", out_list.getvalue())
+
+
 class GrepTests(unittest.TestCase):
-    BASE = dict(
-        agent="pi", limit=10, max_hits=3, context=20, cwd=None, since=None,
-        until=None, all=False, include_reasoning=False, no_prefilter=False,
-        json=True, unsafe_raw=False,
-    )
+    BASE: ClassVar[dict[str, object]] = {
+        "agent": "pi", "limit": 10, "max_hits": 3, "context": 20, "cwd": None, "since": None,
+        "until": None, "all": False, "include_reasoning": False, "no_prefilter": False,
+        "json": True, "unsafe_raw": False,
+    }
 
     def _run(self, root: Path, sessions, events_by_path, **overrides):
         adapter = SimpleNamespace(
@@ -649,6 +841,106 @@ class GrepTests(unittest.TestCase):
     def test_sql_prefilter_skipped_for_unicode_case(self):
         self.assertTrue(hub._unicode_cased("Привет"))
         self.assertFalse(hub._unicode_cased("运行状态 ABC"))
+        # End-to-end check on real SQLite DB: querying "Привет" finds "привет мир"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "opencode.db"
+            con = sqlite3.connect(db)
+            con.executescript(
+                "CREATE TABLE session (id TEXT, slug TEXT, directory TEXT, title TEXT, "
+                "time_created INTEGER, time_updated INTEGER);"
+                "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+                "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+            )
+            con.execute("INSERT INTO session VALUES ('ses_ru', 's', 'F:/d', 't', 1000, 2000)")
+            con.execute("INSERT INTO message VALUES ('m1', 'ses_ru', 1000, ?)", (json.dumps({"role": "user"}),))
+            con.execute(
+                "INSERT INTO part VALUES ('p1', 'm1', 'ses_ru', 1000, ?)",
+                (json.dumps({"type": "text", "text": "привет мир"}, ensure_ascii=False),),
+            )
+            con.commit()
+            con.close()
+
+            args_pre = SimpleNamespace(
+                **{**self.BASE, "agent": "opencode", "query": "Привет", "no_prefilter": False}
+            )
+            args_full = SimpleNamespace(
+                **{**self.BASE, "agent": "opencode", "query": "Привет", "no_prefilter": True}
+            )
+            out_pre, out_full = io.StringIO(), io.StringIO()
+            with patch.object(hub, "agent_dir", return_value=root), redirect_stdout(out_pre):
+                self.assertEqual(hub.cmd_grep(args_pre), 0)
+            with patch.object(hub, "agent_dir", return_value=root), redirect_stdout(out_full):
+                self.assertEqual(hub.cmd_grep(args_full), 0)
+            d_pre = json.loads(out_pre.getvalue())[0]
+            d_full = json.loads(out_full.getvalue())[0]
+            self.assertEqual(d_pre["prefilter"], "none")
+            self.assertEqual([s["id"] for s in d_pre["sessions"]], ["ses_ru"])
+            self.assertEqual(d_pre["sessions"], d_full["sessions"])
+
+    def test_grep_prefilter_parity_nul_codex_archive_tool_name_and_missing_zstd(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # 1. NUL-byte JSONL + forward slash escape + tool name matching + prefilter parity
+            ag_root = root / "ag"
+            ag_log = ag_root / "s1" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            ag_log.parent.mkdir(parents=True)
+            ag_log.write_bytes(
+                b'{"type":"USER_INPUT","step_index":0,"content":"prefix\\u0000 a/b path"}\n'
+                b'{"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[{"name":"special_tool_xyz","args":{}}]}\n'
+            )
+            for query in ("a/b", "special_tool_xyz"):
+                out_pre, out_full = io.StringIO(), io.StringIO()
+                with patch.object(hub, "agent_dir", return_value=ag_root), redirect_stdout(out_pre):
+                    hub.cmd_grep(SimpleNamespace(**{**self.BASE, "agent": "antigravity", "query": query, "no_prefilter": False}))
+                with patch.object(hub, "agent_dir", return_value=ag_root), redirect_stdout(out_full):
+                    hub.cmd_grep(SimpleNamespace(**{**self.BASE, "agent": "antigravity", "query": query, "no_prefilter": True}))
+                self.assertEqual(
+                    json.loads(out_pre.getvalue())[0]["sessions"],
+                    json.loads(out_full.getvalue())[0]["sessions"],
+                )
+                self.assertEqual(len(json.loads(out_pre.getvalue())[0]["sessions"]), 1)
+
+            # 2. Codex archived_sessions outside agent_dir never dropped by prefilter
+            codex_base = root / "codex_home"
+            sessions_dir = codex_base / "sessions"
+            archived_dir = codex_base / "archived_sessions"
+            sessions_dir.mkdir(parents=True)
+            archived_dir.mkdir(parents=True)
+            sid = "019bdbc5-c050-70f0-a753-14c42c7ecbcb"
+            (archived_dir / f"rollout-2026-01-20T22-18-48-{sid}.jsonl").write_text(
+                json.dumps({"timestamp": "2026-01-20T14:18:48Z", "type": "session_meta", "payload": {"id": sid}})
+                + "\n"
+                + json.dumps({"timestamp": "2026-01-20T14:19:00Z", "type": "event_msg", "payload": {"type": "user_message", "message": "archived_needle_token"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            out_arch = io.StringIO()
+            with patch.object(hub, "agent_dir", return_value=sessions_dir), redirect_stdout(out_arch):
+                rc = hub.cmd_grep(SimpleNamespace(**{**self.BASE, "agent": "codex", "query": "archived_needle_token"}))
+            self.assertEqual(rc, 0)
+            self.assertEqual([s["id"] for s in json.loads(out_arch.getvalue())[0]["sessions"]], [sid])
+
+            # 3. Missing zstandard emits single warning instead of N per-file errors
+            for idx in range(3):
+                p = sessions_dir / f"rollout-2026-12-01T00-00-0{idx}-11111111-1111-1111-1111-11111111111{idx}.jsonl.zst"
+                p.write_bytes(b"fake_zst")
+            err_buf = io.StringIO()
+            with patch.object(hub, "agent_dir", return_value=sessions_dir), patch.object(
+                zstd_util, "_zstandard", None
+            ), patch.object(zstd_util, "_stdlib_zstd", None), redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                rc = hub.cmd_grep(SimpleNamespace(**{**self.BASE, "agent": "codex", "query": "archived_needle_token"}))
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(err_buf.getvalue().strip().splitlines()), 1)
+
+            # 4. --include-reasoning + --text-only includes thinking
+            evs = [Event("thinking", "hidden_reason_tok", ref=SourceRef(line=1))]
+            hits = hub._grep_events(evs, "hidden_reason_tok", include_reasoning=True, roles={"user", "assistant"})
+            self.assertEqual(len(hits), 1)
+            # Confirm adapters imported are exercised cleanly
+            self.assertIsNotNone(antigravity)
+            self.assertIsNotNone(codex)
+            self.assertIsNotNone(opencode)
 
     def test_grep_text_only_and_role_filters_out_tool_noise(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -814,21 +1106,69 @@ class GrepTests(unittest.TestCase):
             self.assertIn("已按预算截断", clipped)
 
     def test_error_hints_and_parser_suggestions(self):
-        # 1. 参数纠错提示：claude -> claude_code
+        # 1. 参数纠错提示：claude -> claude_code；未知 agent 不误推荐子命令
         parser = hub.build_parser()
         err_buf = io.StringIO()
-        with redirect_stderr(err_buf):
-            with self.assertRaises(SystemExit) as ctx:
-                parser.parse_args(["list", "claude"])
+        with redirect_stderr(err_buf), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(["list", "claude"])
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("claude_code", err_buf.getvalue())
         self.assertIn("提示:", err_buf.getvalue())
+
+        err_buf2 = io.StringIO()
+        with redirect_stderr(err_buf2), self.assertRaises(SystemExit) as ctx2:
+            parser.parse_args(["list", "invalid_agent"])
+        self.assertEqual(ctx2.exception.code, 2)
+        self.assertNotIn("finalize", err_buf2.getvalue())
 
         # 2. 业务异常引导
         self.assertIn("ahub list", hub._error_hint(ValueError("所有 agent 均无会话匹配 'xyz'")))
         self.assertIn("claude_code", hub._error_hint(ValueError("未知 agent: 'claude'（可选: ...）")))
         self.assertIn("--with-tools", hub._error_hint(ValueError("antigravity: ref 未命中: line=999")))
         self.assertIn("--include-reasoning", hub._error_hint(ValueError("pi: ref 命中的均为 thinking")))
+
+        # 3. _apply_char_budget protects single-line ref & ignores CRLF false truncation
+        crlf_text = "line1\r\nline2"
+        self.assertEqual(hub._apply_char_budget(crlf_text, len(crlf_text)), crlf_text)
+        long_ref_line = "prefix " + ("x" * 30) + " [line=42] " + ("y" * 50)
+        clipped_ref = hub._apply_char_budget(long_ref_line, 42)
+        self.assertNotIn("[line=4…", clipped_ref)
+
+    def test_entrypoints_version_and_cli_subcommands_smoke(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for cmd in (
+            [sys.executable, "-m", "agent_hub", "--version"],
+            [sys.executable, str(repo_root / "tools" / "hub.py"), "--version"],
+        ):
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True, cwd=repo_root)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn(__version__, proc.stdout)
+
+        # cmd_digest & cmd_verify JSON smoke test
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dirs = {"digests": root / "digests", "handoff": root / "handoff", "templates": hub.out_dirs()["templates"]}
+            src = root / "s.jsonl"
+            src.write_text("", encoding="utf-8")
+            sess = SessionInfo("sid-verify123", src, date="2026-12-01", title="smoke")
+            evs = [Event("user", "hello", ref=SourceRef(line=1)), Event("assistant", "world", ref=SourceRef(line=2))]
+            out_dig = io.StringIO()
+            with patch.object(hub, "out_dirs", return_value=dirs), patch.object(
+                hub, "_resolve_session_events", return_value=("pi", SimpleNamespace(), sess, evs)
+            ), redirect_stdout(out_dig):
+                rc = hub.cmd_digest(
+                    SimpleNamespace(agent="pi", prefix="sid-verify123", full=False, unsafe_raw=False, include_reasoning=False)
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(Path(out_dig.getvalue().strip()).is_file())
+
+            out_ver = io.StringIO()
+            bad_md = root / "bad.md"
+            bad_md.write_text("---\nstatus: draft\nsource_agent: unknown\n---\n", encoding="utf-8")
+            with redirect_stdout(out_ver):
+                rc_v = hub.cmd_verify(SimpleNamespace(path=str(bad_md), json=True))
+            self.assertEqual(rc_v, 1)
+            self.assertIs(json.loads(out_ver.getvalue())["ok"], False)
 
 
 if __name__ == "__main__":

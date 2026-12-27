@@ -1,14 +1,14 @@
 ---
 handoff_schema: 2
 status: "draft"
-source_agent: "{{agent}}"
-source_session_id: "{{session_id}}"
-source_thread_id: "{{thread_id}}"
-source_digest: "{{digest}}"
-source_digest_sha256: "{{digest_sha256}}"
-source_path: "{{source_path}}"
+source_agent: {{agent}}
+source_session_id: {{session_id}}
+source_thread_id: {{thread_id}}
+source_digest: {{digest}}
+source_digest_sha256: {{digest_sha256}}
+source_path: {{source_path}}
 source_event_count: {{source_event_count}}
-generated_at: "{{generated_at}}"
+generated_at: {{generated_at}}
 ---
 
 # 交接单：{{goal}}

@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent_hub import __version__
 from agent_hub.core import redact
 from agent_hub.core.digest import build_digest, extract_file_refs
 from agent_hub.core.events import Event, ref_matches, ref_text
@@ -27,11 +28,27 @@ from agent_hub.core.registry import (
     out_dirs,
     workspace_root,
 )
-from agent_hub.core.resolve import dedupe_by_id, resolve_session as core_resolve_session, unique_prefixes
+from agent_hub.core.resolve import dedupe_by_id, unique_prefixes
+from agent_hub.core.resolve import resolve_session as core_resolve_session
+from agent_hub.core.zstd_util import ZST_SUFFIXES, has_zstd
+
+_INITIAL_HUB_ROOT = workspace_root()
+HUB_ROOT = _INITIAL_HUB_ROOT
+_INITIAL_INSTALLED_SKILL = default_installed_skill_path()
+INSTALLED_SKILL = _INITIAL_INSTALLED_SKILL
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
-HUB_ROOT = workspace_root()
-INSTALLED_SKILL = default_installed_skill_path()
+def _hub_root() -> Path:
+    if HUB_ROOT != _INITIAL_HUB_ROOT:
+        return HUB_ROOT
+    return workspace_root()
+
+
+def _installed_skill_path() -> Path:
+    if INSTALLED_SKILL != _INITIAL_INSTALLED_SKILL:
+        return INSTALLED_SKILL
+    return default_installed_skill_path()
 _REF_TOKEN_RE = re.compile(r"\b(?:line|step|id|msg|part)=[A-Za-z0-9_.:/-]+")
 _CHARS_PER_TOKEN = 3
 _AGENT_ALIASES = {
@@ -82,6 +99,20 @@ def _resolve_char_budget(args) -> int | None:
     return min(limits) if limits else None
 
 
+def _safe_slice_line(line: str, max_chars: int) -> str:
+    """对超出预算的首行做截断，绝不把 _REF_TOKEN_RE 坐标切残。"""
+    if len(line) <= max_chars:
+        return line
+    cut = max(1, max_chars - 1)
+    for match in _REF_TOKEN_RE.finditer(line):
+        if match.start() < cut < match.end():
+            cut = match.start() if match.start() > 0 else match.end()
+            break
+    if cut >= len(line):
+        return line
+    return line[:cut] + "…"
+
+
 def _apply_char_budget(
     text: str,
     max_chars: int | None,
@@ -89,22 +120,31 @@ def _apply_char_budget(
     hint: str = "可加大 --max-chars/--max-tokens，或用 ahub source <id> <ref> 按需回查",
 ) -> str:
     """按行边界安全裁剪输出文本，避免把单条 ref 截断成残缺坐标。"""
-    if max_chars is None or len(text) <= max_chars:
+    if max_chars is None:
         return text
-    lines = text.splitlines()
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if len(normalized) <= max_chars:
+        return text
+    lines = normalized.splitlines()
     kept: list[str] = []
     used = 0
+    truncated = False
     for line in lines:
         add = len(line) + (1 if kept else 0)
         if kept and used + add > max_chars:
+            truncated = True
             break
         if not kept and len(line) > max_chars:
-            kept.append(line[: max(1, max_chars - 1)] + "…")
-            used = len(kept[0])
+            sliced = _safe_slice_line(line, max_chars)
+            kept.append(sliced)
+            used = len(sliced)
+            truncated = len(sliced) < len(line) or len(lines) > 1
             break
         kept.append(line)
         used += add
-    notice = f"… [已按预算截断：输出 {used} / 总计 {len(text)} 字符；{hint}]"
+    if not truncated and len(kept) == len(lines):
+        return text
+    notice = f"… [已按预算截断：输出 {used} / 总计 {len(normalized)} 字符；{hint}]"
     return ("\n".join(kept) + "\n" + notice) if kept else notice
 
 
@@ -162,9 +202,14 @@ class _HubArgumentParser(argparse.ArgumentParser):
         m = re.search(r"invalid choice:\s*'([^']+)'", message)
         if m:
             bad = m.group(1)
-            sug_agent = _suggest_agent(bad)
-            if sug_agent and "choose from" in message and sug_agent in message:
-                return f"平台名应为 {sug_agent!r}（不是 {bad!r}）；全部平台: {', '.join(agent_keys())}"
+            is_agent_arg = "argument agent:" in message or (
+                "choose from" in message and any(ag in message for ag in agent_keys())
+            )
+            if is_agent_arg:
+                sug_agent = _suggest_agent(bad)
+                if sug_agent:
+                    return f"平台名应为 {sug_agent!r}（不是 {bad!r}）；全部平台: {', '.join(agent_keys())}"
+                return f"未知平台 {bad!r}；全部平台: {', '.join(agent_keys())}"
             sub_names = list(_SUBCOMMAND_EXAMPLES.keys())
             sug_cmd = difflib.get_close_matches(bad.lower(), sub_names, n=1, cutoff=0.5)
             if sug_cmd:
@@ -273,7 +318,7 @@ def _unpack_target(args, *, with_ref: bool = False) -> tuple[str | None, str, li
             return target[0], target[1], target[2:]
         if len(target) >= 2 and target[0] not in valid:
             return None, target[0], target[1:]
-        raise ValueError("用法: hub.py source [agent] <session_id> <ref...>")
+        raise ValueError("用法: ahub source [agent] <session_id> <ref...>")
     if len(target) == 1:
         return None, target[0], []
     if len(target) == 2:
@@ -302,7 +347,7 @@ def _activity_ts(session) -> float:
     if raw:
         try:
             return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             pass
     try:
         return session.path.stat().st_mtime
@@ -461,7 +506,7 @@ def cmd_list(args) -> int:
             continue
 
         prefixes = unique_prefixes([session.session_id for session in all_sessions])
-        rows = list(zip(prefixes, all_sessions))
+        rows = list(zip(prefixes, all_sessions, strict=True))
         total = len(rows)
 
         if args.query:
@@ -497,7 +542,7 @@ def cmd_list(args) -> int:
                             "date": session.date or None,
                             "title": _safe(session.title, args.unsafe_raw),
                             "updated_at": session.updated_at or None,
-                            "model": session.model,
+                            "model": _safe(session.model, args.unsafe_raw) if session.model else None,
                             "cwd": _safe(session.cwd, args.unsafe_raw),
                             "is_subagent": session.is_subagent,
                         }
@@ -523,7 +568,8 @@ def cmd_list(args) -> int:
                 "show/digest 均定位到最新一份）"
             )
         for prefix, session in visible:
-            model = f" [{session.model}]" if session.model else ""
+            safe_model = _safe(session.model, args.unsafe_raw) if session.model else ""
+            model = f" [{safe_model}]" if safe_model else ""
             thread = (
                 f" thread={session.thread_id[:8]}"
                 if session.thread_id and session.thread_id != session.session_id
@@ -596,16 +642,38 @@ def cmd_digest(args) -> int:
     return 0
 
 
+def _redact_events(events: list[Event]) -> list[Event]:
+    return [
+        Event(
+            kind=event.kind,
+            text=redact.redact(event.text),
+            tool=event.tool,
+            args=redact.redact(event.args),
+            ref=event.ref,
+            ts=event.ts,
+            status=event.status,
+            error=redact.redact(event.error),
+        )
+        for event in events
+    ]
+
+
 def cmd_files(args) -> int:
     agent, prefix, _ = _unpack_target(args)
     _, _, _, events = _resolve_session_events(agent, prefix)
-    refs = extract_file_refs(events, include_reasoning=args.include_reasoning)
+    unsafe_raw = bool(getattr(args, "unsafe_raw", False))
+    if unsafe_raw:
+        target_events = events
+    else:
+        redact.reset_counter()
+        target_events = _redact_events(events)
+    refs = extract_file_refs(target_events, include_reasoning=args.include_reasoning)
     if args.json:
         print(
             json.dumps(
                 [
                     {
-                        "path": ref.path,
+                        "path": _safe(ref.path, unsafe_raw),
                         "action": ref.action,
                         "confidence": ref.confidence,
                         "source_ref": ref.source_ref,
@@ -618,10 +686,11 @@ def cmd_files(args) -> int:
         )
     else:
         for ref in refs:
+            shown_path = _safe(ref.path, unsafe_raw)
             if args.actions:
-                print(f"{ref.action}\t{ref.confidence}\t{ref.path}")
+                print(f"{ref.action}\t{ref.confidence}\t{shown_path}")
             else:
-                print(ref.path)
+                print(shown_path)
     return 0
 
 
@@ -663,7 +732,7 @@ def _handoff_fragments(events: list[Event], file_refs) -> dict[str, str]:
             f"session:{_table_cell(file_ref.source_ref)} |"
         )
     if not file_rows:
-        file_rows.append("| （未识别到） | uncertain | （待填写） |")
+        file_rows.append("| （未识别到） | - | uncertain | （待填写） |")
 
     evidence_rows = []
     for event in assistants[-3:]:
@@ -699,18 +768,26 @@ def cmd_handoff(args) -> int:
         args.full,
         include_reasoning=args.include_reasoning,
     )
-    suffix = "-full" if args.full else ""
+    suffix = ""
+    if args.full:
+        suffix += "-full"
+    if args.include_reasoning:
+        suffix += "-reasoning"
+    safe_date = session.date if _DATE_RE.fullmatch(session.date or "") else "handover"
     default_name = (
-        f"{session.date or 'handover'}-{resolved_agent}-{_tail(session.session_id)}"
+        f"{safe_date}-{resolved_agent}-{_tail(session.session_id)}"
         f"{suffix}.md"
     )
-    output = (
-        Path(args.out)
-        if args.out
-        else out_dirs()["handoff"] / "drafts" / default_name
-    )
-    if not output.is_absolute():
-        output = HUB_ROOT / output
+    hub_root = _hub_root()
+    if args.out:
+        output = Path(args.out).expanduser()
+        if not output.is_absolute():
+            output = hub_root / output
+    else:
+        drafts_dir = (out_dirs()["handoff"] / "drafts").resolve()
+        output = (drafts_dir / default_name).resolve()
+        if not output.is_relative_to(drafts_dir):
+            raise ValueError(f"draft 输出路径越界: {output}")
     if output.exists() and not args.force:
         raise ValueError(f"draft 已存在: {output}（人工填写内容不会被覆盖；确认覆盖请加 --force）")
 
@@ -722,42 +799,44 @@ def cmd_handoff(args) -> int:
     digest_hash = hashlib.sha256(canonical_digest.encode("utf-8")).hexdigest()
     _atomic_write(digest_path, digest)
 
-    file_refs = extract_file_refs(events, include_reasoning=args.include_reasoning)
+    safe_events = _redact_events(events)
+    file_refs = extract_file_refs(safe_events, include_reasoning=args.include_reasoning)
     fragments = _handoff_fragments(events, file_refs)
     template = (out_dirs()["templates"] / "handoff.md").read_text(encoding="utf-8")
     goal = _snippet(args.goal or session.title or f"{resolved_agent} 会话交接", 160)
     generated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        source_path = session.path.resolve().relative_to(HUB_ROOT.resolve()).as_posix()
+        source_path = session.path.resolve().relative_to(hub_root.resolve()).as_posix()
     except (ValueError, OSError):
         source_path = session.path.resolve().as_posix()
     try:
-        digest_rel = digest_path.resolve().relative_to(HUB_ROOT.resolve()).as_posix()
+        digest_rel = digest_path.resolve().relative_to(hub_root.resolve()).as_posix()
     except (ValueError, OSError):
         digest_rel = digest_path.resolve().as_posix()
     replacements = {
         "{{goal}}": goal,
-        "{{agent}}": resolved_agent,
-        "{{session_id}}": session.session_id,
-        "{{thread_id}}": session.thread_id or "",
+        "{{agent}}": json.dumps(resolved_agent, ensure_ascii=False),
+        "{{session_id}}": json.dumps(session.session_id, ensure_ascii=False),
+        "{{thread_id}}": json.dumps(session.thread_id or "", ensure_ascii=False),
         "{{date}}": session.date or "",
         "{{model}}": _safe(session.model or ""),
         "{{cwd}}": _safe(session.cwd or ""),
-        "{{digest}}": digest_rel,
-        "{{digest_sha256}}": digest_hash,
-        "{{source_path}}": source_path,
+        "{{digest}}": json.dumps(digest_rel, ensure_ascii=False),
+        "{{digest_sha256}}": json.dumps(digest_hash, ensure_ascii=False),
+        "{{source_path}}": json.dumps(source_path, ensure_ascii=False),
         "{{source_event_count}}": str(len(events)),
         "{{digest_body}}": canonical_digest,
-        "{{generated_at}}": generated_at,
+        "{{generated_at}}": json.dumps(generated_at, ensure_ascii=False),
         "{{context}}": fragments["context"],
         "{{completed}}": fragments["completed"],
         "{{files_table}}": fragments["files_table"],
         "{{evidence_table}}": fragments["evidence_table"],
     }
-    body = template
-    for placeholder, value in replacements.items():
-        body = body.replace(placeholder, value)
-    body = re.sub(r"\{\{[^{}]+\}\}", "（待填写）", body)
+    body = re.sub(
+        r"\{\{[^{}]+\}\}",
+        lambda match: replacements.get(match.group(0), "（待填写）"),
+        template,
+    )
 
     _atomic_write(output, body)
     if not digest_path.is_file():
@@ -832,20 +911,25 @@ def _grep_needles(query: str) -> list[str]:
     """预筛用的字面量：原文 + 各家 JSON 序列化后的形态（全部小写）。
 
     源文件里的文本是 JSON 转义过的：引号/反斜杠/换行会变，Python 默认把非
-    ASCII 转成 \\uXXXX，Go 会把 < > & 转成 \\u003c 等。预筛只需是超集。
+    ASCII 转成 \\uXXXX，Go 会把 < > & 转成 \\u003c 等，部分实现还会把 / 转成 \\/。
+    预筛只需是超集。
     """
     plain = json.dumps(query, ensure_ascii=False)[1:-1]
+    ascii_esc = json.dumps(query)[1:-1]
     variants = {
         query,
         plain,
-        json.dumps(query)[1:-1],
+        plain.replace("/", "\\/"),
+        ascii_esc,
+        ascii_esc.replace("/", "\\/"),
         plain.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"),
+        ascii_esc.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"),
     }
     return sorted(variant.lower() for variant in variants if variant)
 
 
 def _unicode_cased(query: str) -> bool:
-    """含非 ASCII 的大小写字母：SQLite lower() 只折叠 ASCII，此时跳过 SQL 预筛。"""
+    """含非 ASCII 的大小写字母：SQLite lower() 与 JSON \\uXXXX 均无法跨大小写折叠。"""
     return any(ord(char) > 127 and char.lower() != char.upper() for char in query)
 
 
@@ -853,20 +937,22 @@ def _rg_candidates(root: Path, needles: list[str], glob: str = "*.jsonl") -> set
     """rg 预筛 root 下的匹配 JSONL，返回命中文件（normcase 路径）；不可用返回 None。
 
     --hidden：Antigravity 会话在 .system_generated/ 下；--no-ignore：数据目录里
-    的 .gitignore 不应影响搜索。rg 出错（返回码 2）时整体回退全量解析。
+    的 .gitignore 不应影响搜索；--text：含 NUL 字节的 JSONL 仍按文本匹配；
+    --follow：兼容软链接目录。rg 出错（返回码 2）时整体回退全量解析。
     """
     rg = shutil.which("rg")
     if not rg or not root.is_dir():
         return None
     command = [
         rg, "--files-with-matches", "--fixed-strings", "--ignore-case",
-        "--no-messages", "--hidden", "--no-ignore", "--null", "--glob", glob,
+        "--no-messages", "--hidden", "--no-ignore", "--text", "--follow",
+        "--null", "--glob", glob,
     ]
     for needle in needles:
         command += ["-e", needle]
     command += ["--", str(root)]
     try:
-        proc = subprocess.run(command, capture_output=True, timeout=300)
+        proc = subprocess.run(command, capture_output=True, timeout=300, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode not in (0, 1):
@@ -919,6 +1005,13 @@ def _compile_matcher(pattern: str, is_regex: bool):
     return _literal
 
 
+def _is_under_dir(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _prefilter_clause(
     adapter,
     agent: str,
@@ -930,41 +1023,53 @@ def _prefilter_clause(
     if not sessions:
         return sessions, "none"
     ascii_fold_ok = not any(_unicode_cased(term) for term in terms)
-    if getattr(adapter, "grep_candidates", None) and ascii_fold_ok:
-        ids = adapter.grep_candidates(agent_dir(agent), needles)
+    if not ascii_fold_ok:
+        # 含非 ASCII 大小写字母时，SQLite/bytes/rg(\\uXXXX) 均可能漏检，统一回退全量解析。
+        return sessions, "none"
+    root = agent_dir(agent)
+    if getattr(adapter, "grep_candidates", None):
+        ids = adapter.grep_candidates(root, needles)
         if ids is not None:
             return [session for session in sessions if session.session_id in ids], "sql"
-    if getattr(adapter, "grep_raw_match", None) and ascii_fold_ok:
+    if getattr(adapter, "grep_raw_match", None):
         if len(sessions) > 16:
             with ThreadPoolExecutor(max_workers=8) as pool:
                 flags = list(
                     pool.map(lambda s: adapter.grep_raw_match(s.path, needles), sessions)
                 )
-            return [s for s, ok in zip(sessions, flags) if ok], "raw"
+            return [s for s, ok in zip(sessions, flags, strict=True) if ok], "raw"
         return [
             session for session in sessions if adapter.grep_raw_match(session.path, needles)
         ], "raw"
 
-    plain = [session for session in sessions if session.path.suffix == ".jsonl"]
+    plain_under_root = [
+        session
+        for session in sessions
+        if session.path.suffix == ".jsonl" and _is_under_dir(session.path, root)
+    ]
     db_sessions = [session for session in sessions if session.path.suffix == ".db"]
     rg_hits: set[str] | None = None
     db_hits: set[str] | None = None
     methods: list[str] = []
 
-    if plain:
+    if plain_under_root:
         glob = getattr(adapter, "GREP_GLOB", "*.jsonl")
-        rg_hits = _rg_candidates(agent_dir(agent), needles, glob=glob)
+        rg_hits = _rg_candidates(root, needles, glob=glob)
         if rg_hits is not None:
             methods.append("rg")
-    if db_sessions and getattr(adapter, "grep_db_candidates", None) and ascii_fold_ok:
-        db_hits = adapter.grep_db_candidates(agent_dir(agent), needles)
+    if db_sessions and getattr(adapter, "grep_db_candidates", None):
+        db_hits = adapter.grep_db_candidates(root, needles)
         if db_hits is not None:
             methods.append("sql")
 
     if methods:
         kept = []
         for session in sessions:
-            if session.path.suffix == ".jsonl" and rg_hits is not None:
+            if (
+                session.path.suffix == ".jsonl"
+                and rg_hits is not None
+                and _is_under_dir(session.path, root)
+            ):
                 if os.path.normcase(os.path.abspath(session.path)) in rg_hits:
                     kept.append(session)
             elif session.path.suffix == ".db" and db_hits is not None:
@@ -1016,39 +1121,43 @@ def _grep_events(
     is_regex: bool = False,
     or_terms: list[str] | None = None,
     and_terms: list[str] | None = None,
-) -> list[tuple[Event, str, str]]:
+) -> list[tuple[Event, str, str, frozenset[str]]]:
     """事件级匹配（大小写不敏感）。
 
-    返回 (event, matched_field, matched_pattern) 列表。
+    返回 (event, matched_field, primary_pattern, matched_patterns) 列表。
     支持：
     - base 子句（query 或任一 or_terms）
     - 每个 and_term 必须在同一会话的过滤后事件中全部出现
-    - roles 事件类型过滤（默认跳过 thinking，除非 include_reasoning 或显式指定 thinking）
+    - roles 事件类型过滤（指定 --include-reasoning 时同时纳入 thinking）
     """
-    base_patterns = [query] + [t for t in (or_terms or []) if t.strip()]
+    base_patterns = [query, *(t for t in (or_terms or []) if t.strip())]
     req_patterns = [t for t in (and_terms or []) if t.strip()]
     base_matchers = [(pat, _compile_matcher(pat, is_regex)) for pat in base_patterns]
     req_matchers = [(pat, _compile_matcher(pat, is_regex)) for pat in req_patterns]
 
+    effective_roles = (roles | {"thinking"}) if (roles is not None and include_reasoning) else roles
+
     base_matched = False
     req_matched = [False] * len(req_matchers)
-    hits: list[tuple[Event, str, str]] = []
+    hits: list[tuple[Event, str, str, frozenset[str]]] = []
 
     for event in events:
-        if roles is not None:
-            if event.kind not in roles:
+        if effective_roles is not None:
+            if event.kind not in effective_roles:
                 continue
         elif event.kind == "thinking" and not include_reasoning:
             continue
-        fields = [f for f in (event.text, event.args, event.error) if f]
+        fields = [f for f in (event.text, event.args, event.error, event.tool) if f]
         if not fields:
             continue
 
         chosen: tuple[str, str] | None = None
+        matched_pats: set[str] = set()
         for pat, matcher in base_matchers:
             for field in fields:
                 if matcher(field) is not None:
                     base_matched = True
+                    matched_pats.add(pat)
                     if chosen is None:
                         chosen = (field, pat)
                     break
@@ -1059,12 +1168,13 @@ def _grep_events(
             for field in fields:
                 if matcher(field) is not None:
                     req_matched[idx] = True
+                    matched_pats.add(pat)
                     if chosen is None:
                         chosen = (field, pat)
                     break
 
         if chosen is not None:
-            hits.append((event, chosen[0], chosen[1]))
+            hits.append((event, chosen[0], chosen[1], frozenset(matched_pats)))
 
     if not base_matched or not all(req_matched):
         return []
@@ -1072,10 +1182,10 @@ def _grep_events(
 
 
 def _select_preview_hits(
-    hits: list[tuple[Event, str, str]],
+    hits: list,
     max_hits: int,
     and_terms: list[str],
-) -> list[tuple[Event, str, str]]:
+) -> list:
     """在超过 max_hits 时优先保留正文（user/assistant）及各 AND 条件代表命中，再恢复时间序。"""
     if len(hits) <= max_hits:
         return hits
@@ -1092,8 +1202,11 @@ def _select_preview_hits(
     for term in and_terms:
         for prefer_text in (True, False):
             found = False
-            for idx, (ev, _, pat) in enumerate(hits):
-                if pat == term and (not prefer_text or ev.kind in ("user", "assistant")):
+            for idx, hit in enumerate(hits):
+                ev = hit[0]
+                pat = hit[2]
+                pats = hit[3] if len(hit) > 3 else {pat}
+                if term in pats and (not prefer_text or ev.kind in ("user", "assistant")):
                     _pick(idx)
                     found = True
                     break
@@ -1101,8 +1214,8 @@ def _select_preview_hits(
                 break
 
     # 再优先挑选 user/assistant 正文命中，最后回填工具/其他命中
-    for idx, (ev, _, _) in enumerate(hits):
-        if ev.kind in ("user", "assistant"):
+    for idx, hit in enumerate(hits):
+        if hit[0].kind in ("user", "assistant"):
             _pick(idx)
     for idx in range(len(hits)):
         _pick(idx)
@@ -1113,18 +1226,19 @@ def _select_preview_hits(
 
 def _grep_one_agent(agent: str, args, query: str, needles: list[str]) -> dict:
     parse_errors: list[str] = []
+    warnings: list[str] = []
     is_regex = bool(getattr(args, "regex", False))
     or_terms = [t for t in (getattr(args, "or_terms", None) or []) if str(t).strip()]
     and_terms = [t for t in (getattr(args, "and_terms", None) or []) if str(t).strip()]
     excludes = [e.strip().lower() for e in (getattr(args, "exclude", None) or []) if str(e).strip()]
     roles = _parse_grep_roles(args)
-    base_terms = [query] + or_terms
+    base_terms = [query, *or_terms]
 
     try:
         adapter = _load_adapter(agent)
         all_sessions, _ = dedupe_by_id(adapter.find_sessions(agent_dir(agent)))
         prefixes = unique_prefixes([session.session_id for session in all_sessions])
-        rows, hidden = _filter_rows(list(zip(prefixes, all_sessions)), args)
+        rows, hidden = _filter_rows(list(zip(prefixes, all_sessions, strict=True)), args)
         if excludes:
             rows = [
                 row
@@ -1135,6 +1249,18 @@ def _grep_one_agent(agent: str, args, query: str, needles: list[str]) -> dict:
                     for ex in excludes
                 )
             ]
+        if not has_zstd():
+            zst_count = sum(
+                1 for _, sess in rows if sess.path.suffix.lower() in ZST_SUFFIXES
+            )
+            if zst_count:
+                rows = [
+                    row for row in rows if row[1].path.suffix.lower() not in ZST_SUFFIXES
+                ]
+                warnings.append(
+                    f"  （{agent}: 已跳过 {zst_count} 个 .zst/.zstd 压缩会话；"
+                    '缺少 zstandard，请运行 pip install "agent-hub[zstd]"）'
+                )
         scoped = len(rows)
         if args.no_prefilter or is_regex:
             method = "none"
@@ -1179,6 +1305,7 @@ def _grep_one_agent(agent: str, args, query: str, needles: list[str]) -> dict:
         "agent": agent,
         "error": None,
         "parse_errors": parse_errors,
+        "warnings": warnings,
         "scoped": scoped,
         "parsed": len(rows),
         "method": method,
@@ -1233,6 +1360,8 @@ def cmd_grep(args) -> int:
                 out_lines.append(f"## {agent}\n  （扫描失败: {item['error']}）\n")
             continue
 
+        for warn_msg in item.get("warnings", ()):
+            print(warn_msg, file=sys.stderr)
         for err_msg in item["parse_errors"]:
             failures += 1
             print(err_msg, file=sys.stderr)
@@ -1274,7 +1403,7 @@ def cmd_grep(args) -> int:
                                         is_regex=is_regex,
                                     ),
                                 }
-                                for event, field, matched_pat in _select_preview_hits(
+                                for event, field, matched_pat, *_ in _select_preview_hits(
                                     hits, args.max_hits, and_terms
                                 )
                             ],
@@ -1291,7 +1420,7 @@ def cmd_grep(args) -> int:
         if compact:
             for prefix, session, hits in visible:
                 stamp = _activity_stamp(session) or "?"
-                for event, field, matched_pat in _select_preview_hits(
+                for event, field, matched_pat, *_ in _select_preview_hits(
                     hits, args.max_hits, and_terms
                 ):
                     kind = f"{event.kind}:{event.tool}" if event.tool else event.kind
@@ -1317,7 +1446,7 @@ def cmd_grep(args) -> int:
             out_lines.append(
                 f"  {_activity_stamp(session) or '?'}  {prefix}  {title[:60]}  （{len(hits)} 处）"
             )
-            for event, field, matched_pat in _select_preview_hits(
+            for event, field, matched_pat, *_ in _select_preview_hits(
                 hits, args.max_hits, and_terms
             ):
                 kind = f"{event.kind}:{event.tool}" if event.tool else event.kind
@@ -1397,13 +1526,36 @@ def _events_at(agent: str, session_id: str, path: Path) -> list[Event]:
     return adapter.iter_events(path, session_id)
 
 
+def _extract_digest_checked(text: str) -> tuple[str | None, str | None]:
+    """提取内嵌不可变脱敏摘要并校验块结构；返回 (body, error)。"""
+    has_begin = _DIGEST_BEGIN in text
+    has_end = _DIGEST_END in text
+    if not has_begin and not has_end:
+        return None, None
+    if not has_begin or not has_end:
+        return None, "内嵌 digest 标记不完整（begin/end 成对缺失）"
+    if text.count(_DIGEST_BEGIN) > 1:
+        return None, "handoff 包含多个 digest 块（禁止重复声明）"
+    after = text.split(_DIGEST_BEGIN, 1)[1]
+    if _DIGEST_END not in after:
+        return None, "内嵌 digest 标记顺序错误（end 出现在 begin 之前）"
+    body = after.rsplit(_DIGEST_END, 1)[0]
+    return body.strip(), None
+
+
 def _extract_digest(text: str) -> str | None:
     """取内嵌的不可变脱敏摘要；没有内嵌段则返回 None（兼容旧 handoff）。"""
+    body, err = _extract_digest_checked(text)
+    return None if err else body
 
-    if _DIGEST_BEGIN not in text or _DIGEST_END not in text:
-        return None
-    body = text.split(_DIGEST_BEGIN, 1)[1].split(_DIGEST_END, 1)[0]
-    return body.strip()
+
+def _without_embedded_digest(text: str) -> str:
+    """移除附录 A 内嵌 digest 段，避免原始会话正文触发 ref/未完成标记误报。"""
+    if _DIGEST_BEGIN in text and _DIGEST_END in text:
+        head, rest = text.split(_DIGEST_BEGIN, 1)
+        if _DIGEST_END in rest:
+            return head + rest.rsplit(_DIGEST_END, 1)[1]
+    return text
 
 
 def _collect_refs(text: str) -> list[str]:
@@ -1414,17 +1566,21 @@ def _collect_refs(text: str) -> list[str]:
         if "session:" not in line:
             continue
         for rest in line.split("session:")[1:]:
-            match = _REF_INLINE_RE.search(rest)
+            stripped = rest.lstrip(" \t")
+            match = _REF_INLINE_RE.match(stripped)
             if not match:
                 continue
             end = match.end()
             while True:
-                more = _REF_INLINE_RE.search(rest, end)
+                more = _REF_INLINE_RE.search(stripped, end)
                 if more and more.start() - end <= 1:
                     end = more.end()
                 else:
                     break
-            refs.append(rest[match.start():end])
+            tokens = [tok.rstrip(".:/") for tok in stripped[:end].split()]
+            cleaned = " ".join(tok for tok in tokens if tok)
+            if cleaned:
+                refs.append(cleaned)
     return refs
 
 
@@ -1433,14 +1589,33 @@ def _handoff_events(
     session_id: str,
     metadata: dict[str, object],
     issues: list[str],
+    *,
+    handoff_path: Path | None = None,
 ):
     """定位 handoff 的源事件：优先使用记录的真实文件，旧 handoff 回退到重新解析。"""
 
     pinned = str(metadata.get("source_path") or "")
     if pinned:
-        source_path = Path(pinned)
-        if not source_path.is_absolute():
-            source_path = HUB_ROOT / source_path
+        raw_path = Path(pinned)
+        hub_root = _hub_root().resolve()
+        if ".." in raw_path.parts:
+            issues.append(f"source_path 含越界路径段 '..': {pinned}")
+            return None
+        source_path = raw_path if raw_path.is_absolute() else (hub_root / raw_path)
+        resolved = source_path.resolve()
+        allowed_roots = [hub_root]
+        try:
+            ag_root = agent_dir(agent).resolve()
+            allowed_roots.append(ag_root)
+            if ag_root.parent != ag_root:
+                allowed_roots.append(ag_root.parent)
+        except (KeyError, OSError):
+            pass
+        if handoff_path is not None:
+            allowed_roots.append(handoff_path.resolve().parent)
+        if not any(_is_under_dir(resolved, root) for root in allowed_roots):
+            issues.append(f"source_path 超出允许目录范围: {source_path}")
+            return None
         if not source_path.is_file():
             issues.append(f"pinned source 文件不存在: {source_path}（无法复核 session refs）")
             return None
@@ -1477,8 +1652,10 @@ def _verify_handoff(path: Path) -> tuple[list[str], dict[str, object]]:
         return issues, metadata
 
     expected_hash = str(metadata.get("source_digest_sha256") or "")
-    embedded = _extract_digest(text)
-    if embedded is not None:
+    embedded, embed_error = _extract_digest_checked(text)
+    if embed_error:
+        issues.append(embed_error)
+    elif embedded is not None:
         # 新 handoff 以内嵌摘要为准：digests/ 只是可清理缓存。
         actual_hash = hashlib.sha256(embedded.encode("utf-8")).hexdigest()
         if not expected_hash:
@@ -1487,34 +1664,48 @@ def _verify_handoff(path: Path) -> tuple[list[str], dict[str, object]]:
             issues.append("内嵌 digest SHA256 不匹配（摘要疑似被改动）")
     else:
         digest_value = str(metadata.get("source_digest") or "")
-        digest_path = Path(digest_value)
-        if not digest_path.is_absolute():
-            digest_path = HUB_ROOT / digest_path
-        if not digest_path.is_file():
-            issues.append(f"digest 不存在: {digest_path}")
+        raw_digest = Path(digest_value)
+        hub_root = _hub_root().resolve()
+        digests_dir = out_dirs()["digests"].resolve()
+        if not digest_value or ".." in raw_digest.parts:
+            issues.append(f"source_digest 路径无效或含越界段: {digest_value or '(空)'}")
         else:
-            actual_hash = hashlib.sha256(digest_path.read_bytes()).hexdigest()
-            if not expected_hash:
-                issues.append("source_digest_sha256 缺失")
-            elif actual_hash != expected_hash:
-                issues.append("digest SHA256 不匹配")
+            digest_path = raw_digest if raw_digest.is_absolute() else (hub_root / raw_digest)
+            if not (
+                _is_under_dir(digest_path, digests_dir)
+                or _is_under_dir(digest_path, hub_root)
+            ):
+                issues.append(f"source_digest 超出允许目录范围: {digest_path}")
+            elif not digest_path.is_file():
+                issues.append(f"digest 不存在: {digest_path}")
+            else:
+                actual_hash = hashlib.sha256(digest_path.read_bytes()).hexdigest()
+                if not expected_hash:
+                    issues.append("source_digest_sha256 缺失")
+                elif actual_hash != expected_hash:
+                    issues.append("digest SHA256 不匹配")
 
-    events = _handoff_events(agent, session_id, metadata, issues)
+    events = _handoff_events(agent, session_id, metadata, issues, handoff_path=path)
     if events is None:
         return issues, metadata
 
     expected_count = metadata.get("source_event_count")
     if expected_count is not None:
-        try:
-            if int(expected_count) != len(events):
-                issues.append(
-                    f"源事件数不匹配（handoff {expected_count} / 源 {len(events)}；"
-                    f"源可能已变化，refs 可能指向不同内容）"
-                )
-        except (TypeError, ValueError):
-            pass
+        if isinstance(expected_count, bool):
+            issues.append(f"source_event_count 不是有效整数: {expected_count!r}")
+        else:
+            try:
+                expected_int = int(expected_count)
+            except (TypeError, ValueError):
+                issues.append(f"source_event_count 不是有效整数: {expected_count!r}")
+            else:
+                if expected_int != len(events):
+                    issues.append(
+                        f"源事件数不匹配（handoff {expected_int} / 源 {len(events)}；"
+                        f"源可能已变化，refs 可能指向不同内容）"
+                    )
 
-    refs = _collect_refs(text)
+    refs = _collect_refs(_without_embedded_digest(text))
     if not refs:
         issues.append("未找到任何可机器复核的 session ref")
     for ref in refs:
@@ -1525,12 +1716,12 @@ def _verify_handoff(path: Path) -> tuple[list[str], dict[str, object]]:
 
 
 def _resolve_input_path(raw: str) -> Path:
-    path = Path(raw)
+    path = Path(raw).expanduser()
     if path.is_absolute():
         return path
     if path.exists():
         return path.resolve()
-    return HUB_ROOT / path
+    return _hub_root() / path
 
 
 def cmd_verify(args) -> int:
@@ -1557,19 +1748,20 @@ def cmd_finalize(args) -> int:
     path = _resolve_input_path(args.path)
     text = path.read_text(encoding="utf-8")
     issues, metadata = _verify_handoff(path)
+    body_without_digest = _without_embedded_digest(text)
     pending = [
         marker
         for marker in ("（待填写）", "{{", "☐")
-        if marker in text
+        if marker in body_without_digest
     ]
     if pending:
         issues.append("仍含未完成标记: " + ", ".join(pending))
     evidence_section = ""
-    if "## 6. Evidence" in text:
-        evidence_section = text.split("## 6. Evidence", 1)[1].split("\n## ", 1)[0]
+    if "## 6. Evidence" in body_without_digest:
+        evidence_section = body_without_digest.split("## 6. Evidence", 1)[1].split("\n## ", 1)[0]
     if "✓" not in evidence_section:
         issues.append("Evidence 区没有任何已复核标记 ✓")
-    if not _REF_TOKEN_RE.search(evidence_section):
+    if not _collect_refs(evidence_section):
         issues.append("Evidence 区没有可机器复核的 session ref")
     if str(metadata.get("status")) != "draft":
         issues.append("仅能 finalize status=draft 的 handoff")
@@ -1619,12 +1811,22 @@ def cmd_doctor(args) -> int:
             row["sessions"] = len(sessions)
             row["path_exists"] = agent_dir(agent).exists()
             if args.live and sessions:
-                events = adapter.iter_events(sessions[0].path, sessions[0].session_id)
-                row["sample_events"] = len(events)
-                row["unknown_refs"] = sum(
-                    ref_text(event.ref) == "ref=?" for event in events
-                )
-            row["ok"] = bool(row["path_exists"]) and row.get("unknown_refs", 0) == 0
+                sample = sessions[0]
+                if sample.path.suffix.lower() in ZST_SUFFIXES and not has_zstd():
+                    row["zstd_missing"] = True
+                    row["warning"] = (
+                        '样本为压缩会话但缺少 zstandard，请运行 pip install "agent-hub[zstd]"'
+                    )
+                    row["ok"] = True
+                else:
+                    events = adapter.iter_events(sample.path, sample.session_id)
+                    row["sample_events"] = len(events)
+                    row["unknown_refs"] = sum(
+                        ref_text(event.ref) == "ref=?" for event in events
+                    )
+                    row["ok"] = bool(row["path_exists"]) and row.get("unknown_refs", 0) == 0
+            else:
+                row["ok"] = bool(row["path_exists"]) and row.get("unknown_refs", 0) == 0
         except Exception as error:
             row["ok"] = False
             row["error"] = str(error)
@@ -1632,9 +1834,10 @@ def cmd_doctor(args) -> int:
         rows.append(row)
 
     canonical = canonical_skill_path()
-    installed_exists = INSTALLED_SKILL.is_file()
+    installed_skill = _installed_skill_path()
+    installed_exists = installed_skill.is_file()
     if installed_exists:
-        skill_ok = canonical.is_file() and _sha256(canonical) == _sha256(INSTALLED_SKILL)
+        skill_ok = canonical.is_file() and _sha256(canonical) == _sha256(installed_skill)
         skill_skipped = False
     else:
         # 未安装 skill 时跳过而不视为 CLI 故障（用户可能仅使用命令行）
@@ -1642,7 +1845,7 @@ def cmd_doctor(args) -> int:
         skill_skipped = True
     skill_sync = {
         "canonical": str(canonical),
-        "installed": str(INSTALLED_SKILL),
+        "installed": str(installed_skill),
         "installed_exists": installed_exists,
         "skipped": skill_skipped,
         "ok": skill_ok,
@@ -1658,16 +1861,19 @@ def cmd_doctor(args) -> int:
                 print(f"SKIP  {row['agent']}: 数据目录不存在 {row['path']}")
                 continue
             detail = f"sessions={row.get('sessions', 0)}"
-            if args.live:
+            if row.get("warning"):
+                detail += f" warning={row['warning']}"
+            elif args.live:
                 detail += (
                     f" events={row.get('sample_events', 0)}"
                     f" unknown_refs={row.get('unknown_refs', 0)}"
                 )
             if row.get("error"):
                 detail += f" error={row['error']}"
-            print(f"{'OK' if row['ok'] else 'FAIL'}  {row['agent']}: {detail}")
+            label = "WARN" if row.get("warning") else ("OK" if row["ok"] else "FAIL")
+            print(f"{label:4s}  {row['agent']}: {detail}")
         if skill_sync["skipped"]:
-            print(f"SKIP  skill sync (未安装到 {INSTALLED_SKILL}，可用 ahub-sync-skill --install 安装)")
+            print(f"SKIP  skill sync (未安装到 {installed_skill}，可用 ahub-sync-skill --install 安装)")
         else:
             print(f"{'OK' if skill_sync['ok'] else 'FAIL'}  skill sync")
     return 1 if failed else 0
@@ -1709,6 +1915,11 @@ def _add_budget_flags(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _HubArgumentParser(prog="ahub", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
     agents = agent_keys()
 
@@ -1818,6 +2029,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     command.add_argument("--actions", action="store_true", help="同时显示动作和置信度")
     command.add_argument("--include-reasoning", action="store_true", help="显式包含 reasoning 来源的文件")
+    command.add_argument("--unsafe-raw", action="store_true", help="关闭路径脱敏")
     command.add_argument("--json", action="store_true")
     command.set_defaults(fn=cmd_files)
 

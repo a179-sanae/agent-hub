@@ -6,9 +6,20 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from agent_hub.adapters import alma, antigravity, claude_code, codex, dsh, opencode, pi, workbuddy, zcode
+from agent_hub.adapters import (
+    alma,
+    antigravity,
+    claude_code,
+    codex,
+    dsh,
+    opencode,
+    pi,
+    workbuddy,
+    zcode,
+)
+from agent_hub.core import zstd_util
 from agent_hub.core.digest import build_digest, extract_file_refs
-from agent_hub.core.events import ref_text
+from agent_hub.core.events import ref_matches, ref_text
 
 
 def write_jsonl(path: Path, records: list[dict]) -> None:
@@ -905,9 +916,9 @@ class SqliteAdapterTests(unittest.TestCase):
 
             sessions = opencode.find_sessions(root)
             self.assertEqual(sessions[0].title, "real title")
-            # date=开始日，updated_at=最后互动（time_updated 优先）
+            # date=开始日，updated_at=最后互动（time_updated 优先，带 Z）
             self.assertEqual(sessions[0].date, "2025-09-04")
-            self.assertEqual(sessions[0].updated_at, "2025-09-10T10:26:40")
+            self.assertEqual(sessions[0].updated_at, "2025-09-10T10:26:40Z")
             events = opencode.iter_events(db, "sess-1")
             self.assertIn("part=part-user", ref_text(events[0].ref))
 
@@ -993,7 +1004,7 @@ class SqliteAdapterTests(unittest.TestCase):
             connection.close()
             sessions = zcode.find_sessions(Path(temp))
             self.assertEqual(sessions[0].date, "2025-09-04")
-            self.assertEqual(sessions[0].updated_at, "2025-09-10T10:26:40")
+            self.assertEqual(sessions[0].updated_at, "2025-09-10T10:26:40Z")
 
     def test_alma_find_sessions_and_part_refs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1085,10 +1096,13 @@ class SqliteAdapterTests(unittest.TestCase):
             self.assertIn("part=call_2:result", ref_text(res2.ref))
 
     def test_codex_archived_zst_session_index_and_guardian_subagent(self):
-        try:
-            import zstandard
-        except ImportError:
-            self.skipTest("需要 zstandard 库")
+        if not zstd_util.has_zstd():
+            self.skipTest("需要 zstandard 或 Python 3.14 compression.zstd")
+
+        def _compress(payload: bytes) -> bytes:
+            if zstd_util._zstandard is not None:
+                return zstd_util._zstandard.ZstdCompressor().compress(payload)
+            return zstd_util._stdlib_zstd.compress(payload)
 
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -1126,7 +1140,7 @@ class SqliteAdapterTests(unittest.TestCase):
             ]
             zst_path = sessions_dir / "2026" / "11" / "17" / f"rollout-2026-11-17T10-00-00-{sid_zst}.jsonl.zst"
             raw_bytes = ("\n".join(json.dumps(x, ensure_ascii=False) for x in zst_lines) + "\n").encode("utf-8")
-            zst_path.write_bytes(zstandard.ZstdCompressor().compress(raw_bytes))
+            zst_path.write_bytes(_compress(raw_bytes))
 
             (base / "session_index.jsonl").write_text(
                 json.dumps(
@@ -1186,7 +1200,7 @@ class SqliteAdapterTests(unittest.TestCase):
                         "payload": {
                             "type": "message",
                             "role": "user",
-                            "content": [{"type": "input_text", "text": "# AGENTS.md instructions\nignored"}],
+                            "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>ignored</INSTRUCTIONS>"}],
                         },
                     },
                 ],
@@ -1213,6 +1227,300 @@ class SqliteAdapterTests(unittest.TestCase):
             self.assertEqual(ref_text(events[2].ref), "line=3")
             self.assertTrue(codex.grep_raw_match(zst_path, ["zstd"]))
             self.assertFalse(codex.grep_raw_match(zst_path, ["nonexistent_token_xyz"]))
+
+
+class AdapterHardeningRegressionTests(unittest.TestCase):
+    def test_workbuddy_multiline_user_query_branch_ref_and_error_status(self):
+        sid = "89ad003e-3f20-41c4-9856-352fd76e7809"
+        long_prompt = "第一行很长的真实需求 " + ("内容" * 60) + "\n第二行继续补充关键约束\n第三行验收口径"
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "proj" / f"{sid}.jsonl"
+            write_jsonl(
+                path,
+                [
+                    {
+                        "id": "u1",
+                        "timestamp": 1789482258588,
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": f"<system-reminder>sys</system-reminder>\n<user_query>\n{long_prompt}\n</user_query>"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,xxx"},
+                        ],
+                    },
+                    {
+                        "id": "dead",
+                        "parentId": "u1",
+                        "timestamp": 1789482259000,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "side"}],
+                    },
+                    {
+                        "id": "fcr",
+                        "parentId": "u1",
+                        "timestamp": 1789482260000,
+                        "type": "function_call_result",
+                        "name": "Bash",
+                        "status": "completed",
+                        "output": {"type": "text", "text": "all ok"},
+                    },
+                ],
+            )
+            events = workbuddy.iter_events(path, sid)
+            branch_meta = next(e for e in events if "忽略" in e.text)
+            self.assertNotEqual(ref_text(branch_meta.ref), "branch=main")
+            self.assertIn("line=", ref_text(branch_meta.ref))
+            self.assertIn("part=branch:main", ref_text(branch_meta.ref))
+            user_ev = next(e for e in events if e.kind == "user")
+            self.assertIn("第二行继续补充关键约束", user_ev.text)
+            self.assertIn("第三行验收口径", user_ev.text)
+            self.assertIn("非文本块", user_ev.text)
+            res_ev = next(e for e in events if e.kind == "tool_result")
+            self.assertEqual(res_ev.error, "")
+
+    def test_dsh_deduplicates_embedded_and_standalone_tool_calls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "session.v4.jsonl"
+            write_jsonl(
+                path,
+                [
+                    {
+                        "type": "assistant/message",
+                        "seq": 1,
+                        "data": {
+                            "message": {
+                                "content": [
+                                    {"type": "tool-call", "name": "pwsh", "arguments": {"command": "ls", "a": 1}},
+                                ]
+                            }
+                        },
+                    },
+                    {
+                        "type": "tool/call",
+                        "seq": 2,
+                        "data": {"name": "pwsh", "arguments": json.dumps({"a": 1, "command": "ls"})},
+                    },
+                    {
+                        "type": "tool/call",
+                        "seq": 3,
+                        "data": {"name": "pwsh", "arguments": json.dumps({"command": "pwd"})},
+                    },
+                ],
+            )
+            calls = [e for e in dsh.iter_events(path) if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 2)
+            self.assertIn("ls", calls[0].args)
+            self.assertIn("pwd", calls[1].args)
+
+    def test_alma_exit_zero_stderr_warning_keeps_stdout_and_unique_part_refs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "chat_threads.db"
+            con = sqlite3.connect(db)
+            con.executescript(
+                "CREATE TABLE chat_threads (id TEXT, title TEXT, model TEXT, workspace_id TEXT, created_at TEXT, updated_at TEXT);"
+                "CREATE TABLE chat_messages (id TEXT, thread_id TEXT, parent_id TEXT, message TEXT, metadata TEXT, created_at TEXT);"
+            )
+            con.execute("INSERT INTO chat_threads VALUES ('t1', 'T', 'gpt-x', '', '2026-12-01T00:00:00Z', '2026-12-01T00:01:00Z')")
+            msg = {
+                "role": "assistant",
+                "parts": [
+                    {"type": "text", "text": "part one"},
+                    {"type": "text", "text": "part two"},
+                    {
+                        "type": "tool-Bash",
+                        "toolCallId": "c1",
+                        "state": "output-available",
+                        "input": {"command": "run"},
+                        "output": {"stdout": "REAL_STDOUT", "stderr": "DeprecationWarning", "exitCode": 0},
+                    },
+                    {
+                        "type": "tool-List",
+                        "toolCallId": "c2",
+                        "state": "output-available",
+                        "input": {},
+                        "output": ["item1", "item2"],
+                    },
+                ],
+            }
+            con.execute("INSERT INTO chat_messages VALUES ('m1', 't1', NULL, ?, NULL, '2026-12-01T00:00:05Z')", (json.dumps(msg),))
+            con.commit()
+            con.close()
+
+            events = alma.iter_events(db, "t1")
+            meta_ev = next(e for e in events if e.kind == "meta")
+            self.assertEqual(ref_text(meta_ev.ref), "part=meta:model")
+            res1 = next(e for e in events if e.kind == "tool_result" and "REAL_STDOUT" in e.text)
+            self.assertNotEqual(res1.status, "error")
+            self.assertIn("DeprecationWarning", res1.text)
+            res2 = next(e for e in events if e.kind == "tool_result" and "item1" in e.text)
+            self.assertIn("item2", res2.text)
+            text_events = [e for e in events if e.kind == "assistant"]
+            self.assertEqual(len(text_events), 2)
+            self.assertNotEqual(ref_text(text_events[0].ref), ref_text(text_events[1].ref))
+            self.assertTrue(ref_matches(text_events[1].ref, f"part={text_events[1].ref.part_id}"))
+            self.assertFalse(ref_matches(text_events[0].ref, f"part={text_events[1].ref.part_id}"))
+
+    def test_opencode_bad_json_row_and_non_str_tool_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "opencode.db"
+            con = sqlite3.connect(db)
+            con.executescript(
+                "CREATE TABLE session (id TEXT, slug TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);"
+                "CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+                "CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+            )
+            con.execute("INSERT INTO session VALUES ('s1', 'sl', 'F:/d', 'New session', 1000, 2000)")
+            con.execute("INSERT INTO message VALUES ('m_bad', 's1', 1, '{bad json')")
+            con.execute("INSERT INTO part VALUES ('p_bad', 'm_bad', 's1', 1, '{bad json')")
+            con.execute("INSERT INTO message VALUES ('m_ok', 's1', 2, ?)", (json.dumps({"role": "assistant"}),))
+            con.execute(
+                "INSERT INTO part VALUES ('p_tool', 'm_ok', 's1', 2, ?)",
+                (json.dumps({"type": "tool", "tool": "fetch", "state": {"status": "completed", "input": {}, "output": {"k": 1}}}),),
+            )
+            con.commit()
+            con.close()
+
+            sessions = opencode.find_sessions(root)
+            self.assertEqual(len(sessions), 1)
+            events = opencode.iter_events(db, "s1")
+            res = next(e for e in events if e.kind == "tool_result")
+            self.assertIn('"k": 1', res.text)
+
+    def test_zcode_modelio_trailing_corrupt_line_and_todowrite_preservation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "model-io-sess1.jsonl"
+            valid_line = json.dumps(
+                {
+                    "request": {
+                        "model": "glm-x",
+                        "messages": [
+                            {"role": "user", "content": "请帮我检查 TodoWrite 工具为什么报错"},
+                            {"role": "assistant", "content": [{"type": "text", "text": "好的"}]},
+                        ],
+                    },
+                    "response": {"content": [{"type": "text", "text": "已完成"}]},
+                },
+                ensure_ascii=False,
+            )
+            path.write_text(valid_line + "\n{truncated_corrupt_line\n\n", encoding="utf-8")
+            events = zcode.iter_events(path, "sess1")
+            self.assertTrue(any(e.kind == "user" and "TodoWrite" in e.text for e in events))
+            self.assertTrue(any(e.kind == "meta" and "line=2" in ref_text(e.ref) for e in events))
+
+    def test_antigravity_corrupt_db_degrades_and_fts_utf8_offset_hardening(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ag_root = Path(temp)
+            brain = ag_root / "brain"
+            live_id = "11111111-1111-1111-1111-111111111111"
+            write_jsonl(
+                brain / live_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [{"type": "USER_INPUT", "step_index": 0, "content": "ok live"}],
+            )
+            # Corrupt DB should not break JSONL discovery or exact lookup
+            (ag_root / "conversation_summaries.db").write_bytes(b"corrupt sqlite bytes")
+            sessions = antigravity.find_sessions(brain)
+            self.assertEqual([s.session_id for s in sessions], [live_id])
+            self.assertTrue(antigravity.has_exact_session(brain, live_id))
+            self.assertFalse(antigravity.has_exact_session(brain, ".."))
+            self.assertIsNone(antigravity.grep_db_candidates(brain, ["ok"]))
+
+            # FTS UTF-8 mid-character byte offset snapping & leading non-zero slice & duplicate steps
+            body = "你好世界\n第二段"
+            # Byte 1 is inside the 3-byte UTF-8 sequence of '你'; duplicate step 0 must get distinct part_ids
+            sliced = antigravity._slice_fts_steps(
+                body,
+                json.dumps([[0, 4], [0, 10]]).encode("utf-8"),
+                0,
+                "user",
+            )
+            self.assertGreaterEqual(len(sliced), 3)
+            part_ids = [ev.ref.part_id for _, _, _, ev in sliced]
+            self.assertEqual(len(part_ids), len(set(part_ids)))
+            self.assertTrue(any(":head" in pid for pid in part_ids))
+            for _, _, _, ev in sliced:
+                self.assertNotIn("\ufffd", ev.text)
+
+    def test_corrupt_zst_and_nondict_jsonl_resilience_across_adapters(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Corrupt zst in codex & dsh grep_raw_match must return False (not crash agent grep)
+            bad_zst = root / "bad.jsonl.zst"
+            bad_zst.write_bytes(b"NOT_A_VALID_ZSTD_FRAME")
+            self.assertFalse(codex.grep_raw_match(bad_zst, ["hello"]))
+            self.assertFalse(dsh.grep_raw_match(bad_zst, ["hello"]))
+
+            # Non-dict JSONL lines must not crash any JSONL adapter
+            nondict = root / "nondict.jsonl"
+            nondict.write_text('[]\nnull\n"just-a-string"\n123\n{bad\n', encoding="utf-8")
+            for adapter in (antigravity, codex, claude_code, pi, workbuddy, dsh):
+                events = adapter.iter_events(nondict, "sid-1")
+                self.assertIsInstance(events, list)
+
+            # Codex: active session deduplicates archived duplicate & plain '# AGENTS.md instructions' kept
+            c_base = root / "codex_base"
+            s_dir = c_base / "sessions" / "2026" / "12" / "01"
+            a_dir = c_base / "archived_sessions"
+            s_dir.mkdir(parents=True)
+            a_dir.mkdir(parents=True)
+            sid = "01a1e979-e968-7150-8c5f-1d5879db9999"
+            active_f = s_dir / f"rollout-2026-12-01T10-00-00-{sid}.jsonl"
+            arch_f = a_dir / f"rollout-2026-12-01T10-00-00-{sid}.jsonl"
+            rec = [
+                {"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": sid}},
+                {
+                    "timestamp": "2026-12-01T10:00:01Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md instructions explain this heading"}],
+                    },
+                },
+            ]
+            write_jsonl(active_f, rec)
+            write_jsonl(arch_f, rec)
+            found = codex.find_sessions(c_base / "sessions")
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].path, active_f)
+            evs = codex.iter_events(active_f, sid)
+            self.assertTrue(any(e.kind == "user" and "explain this heading" in e.text for e in evs))
+
+            # Claude Code & Pi error propagation and Pi branch ref
+            cc = root / "cc.jsonl"
+            write_jsonl(
+                cc,
+                [
+                    {
+                        "type": "user",
+                        "uuid": "u1",
+                        "message": {
+                            "content": [{"type": "tool_result", "is_error": True, "content": "boom"}]
+                        },
+                    }
+                ],
+            )
+            cc_res = next(e for e in claude_code.iter_events(cc) if e.kind == "tool_result")
+            self.assertEqual(cc_res.status, "error")
+
+            pi_f = root / "pi.jsonl"
+            write_jsonl(
+                pi_f,
+                [
+                    {"type": "session", "version": 3, "id": "p1", "timestamp": "2026-12-01T00:00:00Z"},
+                    {"type": "message", "id": "a", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": "go"}]}},
+                    {"type": "message", "id": "side", "parentId": "a", "message": {"role": "assistant", "content": [{"type": "text", "text": "drop"}]}},
+                    {"type": "message", "id": "tr", "parentId": "a", "message": {"role": "toolResult", "toolName": "Bash", "isError": True, "content": [{"type": "text", "text": "failed"}]}},
+                ],
+            )
+            pi_events = pi.iter_events(pi_f)
+            pi_branch = next(e for e in pi_events if "忽略" in e.text)
+            self.assertIn("part=branch:main", ref_text(pi_branch.ref))
+            pi_res = next(e for e in pi_events if e.kind == "tool_result")
+            self.assertEqual(pi_res.status, "error")
+            self.assertEqual(pi_res.tool, "Bash")
 
 
 if __name__ == "__main__":

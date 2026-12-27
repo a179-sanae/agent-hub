@@ -23,16 +23,16 @@ from urllib.parse import unquote
 from agent_hub.core.events import Event, SourceRef
 from agent_hub.core.resolve import resolve_session as _core_resolve
 from agent_hub.core.session import SessionInfo, mtime_iso
-from agent_hub.core.sqlgrep import candidate_ids
+from agent_hub.core.sqlgrep import candidate_ids, open_sqlite_ro
 
 GREP_GLOB = "transcript_full.jsonl"
 
 _MODEL_RE = re.compile(r"Model Selection`? from [^ ]* to (.+?)(?=\.\s|\.$|\n)")
-_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _INJECTED_BLOCK_RE = re.compile(
     r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?"
     r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
-    re.S,
+    re.DOTALL,
 )
 _TS_HEADER_LINE_RE = re.compile(
     r"^(?:Created|Completed) At:\s+\d{4}-\d{2}-\d{2}T[^\r\n]*$"
@@ -44,7 +44,7 @@ def _summary_db_path(data_dir: Path) -> Path:
 
 
 def _open_ro(db: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+    return open_sqlite_ro(db, timeout=2.0)
 
 
 def _clean_user_input(raw: str) -> str:
@@ -82,7 +82,7 @@ def _parse_ts(ts_str: str) -> float:
     try:
         dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
         return dt.timestamp()
-    except Exception:
+    except (ValueError, OSError, OverflowError):
         return 0.0
 
 
@@ -95,7 +95,7 @@ def _local_date(ts_str: str) -> str:
         if dt.tzinfo is not None:
             dt = dt.astimezone()
         return dt.strftime("%Y-%m-%d")
-    except Exception:
+    except (ValueError, OSError, OverflowError):
         return cleaned[:10]
 
 
@@ -136,17 +136,34 @@ def _format_title(base_title: str, agent_name: str, is_subagent: bool) -> str:
     return title[:80] or "(无标题)"
 
 
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
 def _load_summary_index(
     data_dir: Path,
-) -> tuple[Path | None, dict[str, dict[str, object]], set[str], dict[str, str]]:
-    """只读加载 conversation_summaries.db 元数据与 FTS 覆盖集合。"""
+) -> tuple[
+    Path | None,
+    dict[str, dict[str, object]],
+    set[str],
+    dict[str, str],
+    dict[str, str],
+]:
+    """只读加载 conversation_summaries.db 元数据与 FTS 覆盖集合；DB 异常时优雅降级。"""
     db = _summary_db_path(data_dir)
     if not db.is_file():
-        return None, {}, set(), {}
+        return None, {}, set(), {}, {}
     summaries: dict[str, dict[str, object]] = {}
     fts_ids: set[str] = set()
     fts_titles: dict[str, str] = {}
-    con = _open_ro(db)
+    fts_updated: dict[str, str] = {}
+    try:
+        con = _open_ro(db)
+    except sqlite3.Error:
+        return None, {}, set(), {}, {}
     try:
         tables = {
             row[0]
@@ -155,52 +172,87 @@ def _load_summary_index(
             ).fetchall()
         }
         if "conversation_summaries" in tables:
-            for (
-                cid,
-                title,
-                preview,
-                last_mod,
-                ws_uris,
-                agent_name,
-                parent_id,
-                depth,
-            ) in con.execute(
-                "SELECT conversation_id, title, preview, last_modified_time, "
-                "workspace_uris, agent_name, parent_conversation_id, nesting_depth "
-                "FROM conversation_summaries"
-            ).fetchall():
-                summaries[str(cid)] = {
-                    "title": str(title or ""),
-                    "preview": str(preview or ""),
-                    "updated_at": _clean_ts(str(last_mod or "")),
-                    "cwd": _parse_workspace_uris(str(ws_uris or "")),
-                    "agent_name": str(agent_name or "").strip(),
-                    "is_subagent": bool((depth or 0) > 0 or str(parent_id or "").strip()),
-                }
+            cols = _table_columns(con, "conversation_summaries")
+            needed = {"conversation_id", "title", "preview", "last_modified_time"}
+            if needed.issubset(cols):
+                ws_expr = "workspace_uris" if "workspace_uris" in cols else "''"
+                ag_expr = "agent_name" if "agent_name" in cols else "''"
+                par_expr = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+                dep_expr = "nesting_depth" if "nesting_depth" in cols else "0"
+                for (
+                    cid,
+                    title,
+                    preview,
+                    last_mod,
+                    ws_uris,
+                    agent_name,
+                    parent_id,
+                    depth,
+                ) in con.execute(
+                    f"SELECT conversation_id, title, preview, last_modified_time, "
+                    f"{ws_expr}, {ag_expr}, {par_expr}, {dep_expr} "
+                    f"FROM conversation_summaries"
+                ).fetchall():
+                    summaries[str(cid)] = {
+                        "title": str(title or ""),
+                        "preview": str(preview or ""),
+                        "updated_at": _clean_ts(str(last_mod or "")),
+                        "cwd": _parse_workspace_uris(str(ws_uris or "")),
+                        "agent_name": str(agent_name or "").strip(),
+                        "is_subagent": bool(
+                            (depth or 0) > 0 or str(parent_id or "").strip()
+                        ),
+                    }
         if "conversations_fts" in tables:
-            for (cid,) in con.execute(
-                "SELECT DISTINCT conversation_id FROM conversations_fts WHERE chunk_index >= 0"
-            ).fetchall():
-                if cid:
-                    fts_ids.add(str(cid))
-            for cid, title in con.execute(
-                "SELECT conversation_id, title FROM conversations_fts "
-                "WHERE chunk_index = -1 AND title != ''"
-            ).fetchall():
-                if cid and title:
-                    fts_titles[str(cid)] = str(title)
+            fts_cols = _table_columns(con, "conversations_fts")
+            if {"conversation_id", "chunk_index"}.issubset(fts_cols):
+                ts_expr = (
+                    "COALESCE(NULLIF(last_modified_time, ''), last_step_created_at)"
+                    if {"last_modified_time", "last_step_created_at"}.issubset(fts_cols)
+                    else (
+                        "last_modified_time"
+                        if "last_modified_time" in fts_cols
+                        else (
+                            "last_step_created_at"
+                            if "last_step_created_at" in fts_cols
+                            else "''"
+                        )
+                    )
+                )
+                for cid, ts_raw in con.execute(
+                    f"SELECT conversation_id, MAX({ts_expr}) FROM conversations_fts "
+                    f"WHERE chunk_index >= 0 GROUP BY conversation_id"
+                ).fetchall():
+                    if cid:
+                        cid_str = str(cid)
+                        fts_ids.add(cid_str)
+                        cleaned_ts = _clean_ts(str(ts_raw or ""))
+                        if cleaned_ts:
+                            fts_updated[cid_str] = cleaned_ts
+                if "title" in fts_cols:
+                    for cid, title in con.execute(
+                        "SELECT conversation_id, title FROM conversations_fts "
+                        "WHERE chunk_index = -1 AND title != ''"
+                    ).fetchall():
+                        if cid and title:
+                            fts_titles[str(cid)] = str(title)
+    except sqlite3.Error:
+        return None, {}, set(), {}, {}
     finally:
         con.close()
-    return db, summaries, fts_ids, fts_titles
+    return db, summaries, fts_ids, fts_titles, fts_updated
 
 
 def _load_single_summary(
     db: Path, session_id: str
-) -> tuple[dict[str, object] | None, bool, str]:
-    """O(1) 单条元数据查询，用于精确 UUID 快路径。"""
+) -> tuple[dict[str, object] | None, bool, str, str]:
+    """O(1) 单条元数据查询，用于精确 UUID 快路径；DB 异常时返回空结果。"""
     if not db.is_file():
-        return None, False, ""
-    con = _open_ro(db)
+        return None, False, "", ""
+    try:
+        con = _open_ro(db)
+    except sqlite3.Error:
+        return None, False, "", ""
     try:
         tables = {
             row[0]
@@ -210,43 +262,119 @@ def _load_single_summary(
         }
         meta = None
         if "conversation_summaries" in tables:
-            row = con.execute(
-                "SELECT title, preview, last_modified_time, workspace_uris, "
-                "agent_name, parent_conversation_id, nesting_depth "
-                "FROM conversation_summaries WHERE conversation_id = ?",
-                (session_id,),
-            ).fetchone()
-            if row:
-                title, preview, last_mod, ws_uris, agent_name, parent_id, depth = row
-                meta = {
-                    "title": str(title or ""),
-                    "preview": str(preview or ""),
-                    "updated_at": _clean_ts(str(last_mod or "")),
-                    "cwd": _parse_workspace_uris(str(ws_uris or "")),
-                    "agent_name": str(agent_name or "").strip(),
-                    "is_subagent": bool((depth or 0) > 0 or str(parent_id or "").strip()),
-                }
-        has_fts = False
-        fts_title = ""
-        if "conversations_fts" in tables:
-            has_fts = (
-                con.execute(
-                    "SELECT 1 FROM conversations_fts "
-                    "WHERE conversation_id = ? AND chunk_index >= 0 LIMIT 1",
+            cols = _table_columns(con, "conversation_summaries")
+            if {"conversation_id", "title", "preview", "last_modified_time"}.issubset(cols):
+                ws_expr = "workspace_uris" if "workspace_uris" in cols else "''"
+                ag_expr = "agent_name" if "agent_name" in cols else "''"
+                par_expr = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+                dep_expr = "nesting_depth" if "nesting_depth" in cols else "0"
+                row = con.execute(
+                    f"SELECT title, preview, last_modified_time, {ws_expr}, "
+                    f"{ag_expr}, {par_expr}, {dep_expr} "
+                    f"FROM conversation_summaries WHERE conversation_id = ?",
                     (session_id,),
                 ).fetchone()
-                is not None
-            )
-            trow = con.execute(
-                "SELECT title FROM conversations_fts "
-                "WHERE conversation_id = ? AND chunk_index = -1 AND title != '' LIMIT 1",
-                (session_id,),
-            ).fetchone()
-            if trow:
-                fts_title = str(trow[0])
-        return meta, has_fts, fts_title
+                if row:
+                    title, preview, last_mod, ws_uris, agent_name, parent_id, depth = row
+                    meta = {
+                        "title": str(title or ""),
+                        "preview": str(preview or ""),
+                        "updated_at": _clean_ts(str(last_mod or "")),
+                        "cwd": _parse_workspace_uris(str(ws_uris or "")),
+                        "agent_name": str(agent_name or "").strip(),
+                        "is_subagent": bool(
+                            (depth or 0) > 0 or str(parent_id or "").strip()
+                        ),
+                    }
+        has_fts = False
+        fts_title = ""
+        fts_updated = ""
+        if "conversations_fts" in tables:
+            fts_cols = _table_columns(con, "conversations_fts")
+            if {"conversation_id", "chunk_index"}.issubset(fts_cols):
+                has_fts = (
+                    con.execute(
+                        "SELECT 1 FROM conversations_fts "
+                        "WHERE conversation_id = ? AND chunk_index >= 0 LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if has_fts:
+                    ts_expr = (
+                        "COALESCE(NULLIF(last_modified_time, ''), last_step_created_at)"
+                        if {"last_modified_time", "last_step_created_at"}.issubset(fts_cols)
+                        else (
+                            "last_modified_time"
+                            if "last_modified_time" in fts_cols
+                            else (
+                                "last_step_created_at"
+                                if "last_step_created_at" in fts_cols
+                                else ""
+                            )
+                        )
+                    )
+                    if ts_expr:
+                        urow = con.execute(
+                            f"SELECT MAX({ts_expr}) FROM conversations_fts "
+                            f"WHERE conversation_id = ? AND chunk_index >= 0",
+                            (session_id,),
+                        ).fetchone()
+                        if urow and urow[0]:
+                            fts_updated = _clean_ts(str(urow[0]))
+                if "title" in fts_cols:
+                    trow = con.execute(
+                        "SELECT title FROM conversations_fts "
+                        "WHERE conversation_id = ? AND chunk_index = -1 AND title != '' LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    if trow:
+                        fts_title = str(trow[0])
+        return meta, has_fts, fts_title, fts_updated
+    except sqlite3.Error:
+        return None, False, "", ""
     finally:
         con.close()
+
+
+def _has_other_fts_prefix(db: Path, prefix: str) -> bool:
+    """检查 conversations_fts 中是否存在以 prefix 开头的其他会话 ID。"""
+    if not db.is_file():
+        return False
+    try:
+        con = _open_ro(db)
+    except sqlite3.Error:
+        return False
+    try:
+        has_tbl = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+            ).fetchone()
+            is not None
+        )
+        if not has_tbl:
+            return False
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        row = con.execute(
+            "SELECT 1 FROM conversations_fts "
+            "WHERE chunk_index >= 0 AND conversation_id != ? "
+            "AND conversation_id LIKE ? ESCAPE '\\' LIMIT 1",
+            (prefix, f"{escaped}%"),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        con.close()
+
+
+def _is_safe_id_segment(cleaned: str) -> bool:
+    return bool(
+        cleaned
+        and cleaned not in (".", "..")
+        and "/" not in cleaned
+        and "\\" not in cleaned
+    )
 
 
 def _scan_session_dir(
@@ -265,7 +393,7 @@ def _scan_session_dir(
     first_source = ""
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
-            head = f.read(65536)
+            head = f.read(262144)
     except OSError:
         return None
     for line in head.splitlines():
@@ -275,10 +403,13 @@ def _scan_session_dir(
             d = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(d, dict):
+            continue
         if not first_type:
             first_type = str(d.get("type") or "")
             first_source = str(d.get("source") or "")
-        created = d.get("created_at")
+        raw_created = d.get("created_at")
+        created = raw_created if isinstance(raw_created, str) else ""
         if created:
             if not first_ts:
                 first_ts = created
@@ -287,15 +418,16 @@ def _scan_session_dir(
                 date = _local_date(created)
         if d.get("type") == "USER_INPUT":
             has_user_input = True
-            if not title:
-                raw = d.get("content", "")
+            raw_content = d.get("content")
+            raw = raw_content if isinstance(raw_content, str) else ""
+            if not title and raw:
                 cleaned = _clean_user_input(raw)
                 if cleaned == raw.strip() and "<" in cleaned:
-                    cleaned = re.sub(r"<[^>]+>.*?</[^>]+>", "", raw, flags=re.S)
+                    cleaned = re.sub(r"<[^>]+>.*?</[^>]+>", "", raw, flags=re.DOTALL)
                     cleaned = re.sub(r"<[^>]+>", "", cleaned).strip()
                 title = (cleaned or raw.strip()).replace("\n", " ")[:80]
-            if not model:
-                mm = _MODEL_RE.search(d.get("content", ""))
+            if not model and raw:
+                mm = _MODEL_RE.search(raw)
                 if mm:
                     model = mm.group(1).strip()
         if title and model and date:
@@ -303,14 +435,15 @@ def _scan_session_dir(
     if not date and last_ts:
         date = _local_date(last_ts)
     updated_at = mtime_iso(p) or last_ts or first_ts or ""
-    date_str = (
-        date
-        if date
-        else (
-            updated_at[:10]
-            or datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d")
-        )
-    )
+    if date:
+        date_str = date
+    elif updated_at:
+        date_str = updated_at[:10]
+    else:
+        try:
+            date_str = datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d")
+        except OSError:
+            date_str = ""
 
     is_subagent = False
     agent_name = ""
@@ -321,7 +454,11 @@ def _scan_session_dir(
         cwd = str(meta.get("cwd") or "")
         if not title:
             title = str(meta.get("title") or meta.get("preview") or "")
-    elif not has_user_input and first_type == "SYSTEM_MESSAGE" and first_source in ("SYSTEM_SDK", "SYSTEM"):
+    elif (
+        not has_user_input
+        and first_type == "SYSTEM_MESSAGE"
+        and first_source in ("SYSTEM_SDK", "SYSTEM")
+    ):
         is_subagent = True
     if not title and fts_title:
         title = fts_title
@@ -343,8 +480,10 @@ def _fts_session_info(
     session_id: str,
     meta: dict[str, object] | None,
     fts_title: str = "",
+    fts_updated: str = "",
 ) -> SessionInfo:
-    updated_at = str(meta.get("updated_at") or "") if meta else ""
+    meta_updated = str(meta.get("updated_at") or "") if meta else ""
+    updated_at = meta_updated or fts_updated
     date_str = _local_date(updated_at) if updated_at else ""
     is_subagent = bool(meta.get("is_subagent")) if meta else False
     agent_name = str(meta.get("agent_name") or "") if meta else ""
@@ -370,10 +509,14 @@ def find_sessions(data_dir: Path) -> list[SessionInfo]:
     """扫描 brain 目录并融合 conversation_summaries.db 早期 FTS 会话，按时间倒序返回。"""
     out: list[SessionInfo] = []
     seen_ids: set[str] = set()
-    db, summaries, fts_ids, fts_titles = _load_summary_index(data_dir)
+    db, summaries, fts_ids, fts_titles, fts_updated = _load_summary_index(data_dir)
 
     if data_dir.is_dir():
-        for uuid_dir in data_dir.iterdir():
+        try:
+            entries = list(data_dir.iterdir())
+        except OSError:
+            entries = []
+        for uuid_dir in entries:
             if not uuid_dir.is_dir():
                 continue
             cid = uuid_dir.name
@@ -396,14 +539,18 @@ def find_sessions(data_dir: Path) -> list[SessionInfo]:
                     cid,
                     meta=summaries.get(cid),
                     fts_title=fts_titles.get(cid, ""),
+                    fts_updated=fts_updated.get(cid, ""),
                 )
             )
             seen_ids.add(cid)
 
-    def _sort_key(s: SessionInfo):
+    def _sort_key(s: SessionInfo) -> float:
         ts_val = _parse_ts(s.updated_at) if s.updated_at else 0.0
         if ts_val:
             return ts_val
+        # 共享 .db 文件的 mtime 不代表单条老会话的时间
+        if s.path.suffix == ".db":
+            return 0.0
         try:
             return s.path.stat().st_mtime
         except OSError:
@@ -416,13 +563,15 @@ def find_sessions(data_dir: Path) -> list[SessionInfo]:
 def has_exact_session(data_dir: Path, session_id: str) -> bool:
     """O(1) 检查完整 UUID 是否属于 Antigravity（新版 JSONL 或早期 FTS 库）。"""
     cleaned = session_id.strip()
-    if not cleaned or "/" in cleaned or "\\" in cleaned:
+    if not _is_safe_id_segment(cleaned):
         return False
-    if (data_dir / cleaned / ".system_generated" / "logs" / "transcript_full.jsonl").is_file():
+    if (
+        data_dir / cleaned / ".system_generated" / "logs" / "transcript_full.jsonl"
+    ).is_file():
         return True
     db = _summary_db_path(data_dir)
     if db.is_file():
-        _, has_fts, _ = _load_single_summary(db, cleaned)
+        _, has_fts, _, _ = _load_single_summary(db, cleaned)
         return has_fts
     return False
 
@@ -430,29 +579,39 @@ def has_exact_session(data_dir: Path, session_id: str) -> bool:
 def resolve_session(data_dir: Path, prefix: str) -> SessionInfo:
     """按 session_id 前缀/尾部定位会话；精确 UUID 命中时走 O(1) 快路径。"""
     cleaned = prefix.strip()
-    if cleaned and "/" not in cleaned and "\\" not in cleaned:
+    if _is_safe_id_segment(cleaned):
         db = _summary_db_path(data_dir)
         if data_dir.is_dir():
             direct = data_dir / cleaned
             if (direct / ".system_generated" / "logs" / "transcript_full.jsonl").is_file():
+                try:
+                    dirs = list(data_dir.iterdir())
+                except OSError:
+                    dirs = []
                 has_other_prefix = any(
                     d.name != cleaned
                     and d.name.startswith(cleaned)
                     and (
                         d / ".system_generated" / "logs" / "transcript_full.jsonl"
                     ).is_file()
-                    for d in data_dir.iterdir()
-                )
+                    for d in dirs
+                ) or _has_other_fts_prefix(db, cleaned)
                 if not has_other_prefix:
-                    meta, _, fts_title = _load_single_summary(db, cleaned)
+                    meta, _, fts_title, _ = _load_single_summary(db, cleaned)
                     info = _scan_session_dir(direct, meta=meta, fts_title=fts_title)
                     if info is not None:
                         return info
         # 完整 UUID 直接查 FTS 索引兜底，免扫全盘
         if len(cleaned) >= 32 and db.is_file():
-            meta, has_fts, fts_title = _load_single_summary(db, cleaned)
-            if has_fts:
-                return _fts_session_info(db, cleaned, meta=meta, fts_title=fts_title)
+            meta, has_fts, fts_title, fts_updated = _load_single_summary(db, cleaned)
+            if has_fts and not _has_other_fts_prefix(db, cleaned):
+                return _fts_session_info(
+                    db,
+                    cleaned,
+                    meta=meta,
+                    fts_title=fts_title,
+                    fts_updated=fts_updated,
+                )
     return _core_resolve(find_sessions(data_dir), "antigravity", prefix)
 
 
@@ -461,23 +620,35 @@ def grep_db_candidates(data_dir: Path, needles: list[str]) -> set[str] | None:
     db = _summary_db_path(data_dir)
     if not db.is_file():
         return None
-    con = _open_ro(db)
     try:
-        has_fts = (
-            con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
-            ).fetchone()
-            is not None
+        con = _open_ro(db)
+        try:
+            has_fts = (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+                ).fetchone()
+                is not None
+            )
+        finally:
+            con.close()
+        if not has_fts:
+            return None
+        return candidate_ids(
+            db,
+            [("conversation_id", "conversations_fts", ("user_body", "agent_body", "title"))],
+            needles,
         )
-    finally:
-        con.close()
-    if not has_fts:
+    except sqlite3.Error:
         return None
-    return candidate_ids(
-        db,
-        [("conversation_id", "conversations_fts", ("user_body", "agent_body", "title"))],
-        needles,
-    )
+
+
+def _snap_utf8_boundary(raw_bytes: bytes, pos: int) -> int:
+    """将字节偏移对齐到 UTF-8 字符起始边界（跳过续字节 0x80..0xBF），避免劈开多字节字符。"""
+    total = len(raw_bytes)
+    pos = max(0, min(pos, total))
+    while pos < total and 0x80 <= raw_bytes[pos] <= 0xBF:
+        pos += 1
+    return pos
 
 
 def _slice_fts_steps(
@@ -485,13 +656,15 @@ def _slice_fts_steps(
     raw_offsets: object,
     chunk_index: int,
     kind: str,
+    *,
+    ts: str = "",
 ) -> list[tuple[int, int, int, Event]]:
     """按 conversations_fts 记录的 UTF-8 字节偏移将拼接正文还原为逐 step 事件。"""
     if not body or not body.strip():
         return []
     tag = "u" if kind == "user" else "a"
     role_rank = 0 if kind == "user" else 1
-    parsed: list[tuple[int, int]] = []
+    parsed: list[tuple[int, int, int]] = []
     if raw_offsets:
         try:
             text_off = (
@@ -501,9 +674,9 @@ def _slice_fts_steps(
             )
             items = json.loads(text_off)
             if isinstance(items, list):
-                for entry in items:
+                for orig_idx, entry in enumerate(items):
                     if isinstance(entry, list) and len(entry) == 2:
-                        parsed.append((int(entry[0]), int(entry[1])))
+                        parsed.append((int(entry[0]), int(entry[1]), orig_idx))
         except (TypeError, ValueError):
             parsed = []
 
@@ -517,22 +690,55 @@ def _slice_fts_steps(
                     kind,
                     body.strip(),
                     ref=SourceRef(part_id=f"fts:{chunk_index}:{tag}:all"),
+                    ts=ts,
                 ),
             )
         ]
 
-    raw_bytes = body.encode("utf-8")
+    # 按字节偏移升序整理，兼容乱序记录
+    parsed.sort(key=lambda item: (item[1], item[2]))
+    raw_bytes = body.encode("utf-8", errors="replace")
     total_len = len(raw_bytes)
     out: list[tuple[int, int, int, Event]] = []
-    for idx, (step_idx, start) in enumerate(parsed):
-        end = parsed[idx + 1][1] if idx + 1 < len(parsed) else total_len
-        if start < 0 or start >= total_len:
+    seen_steps: dict[int, int] = {}
+
+    first_snapped = _snap_utf8_boundary(raw_bytes, parsed[0][1])
+    if first_snapped > 0:
+        lead = raw_bytes[:first_snapped].decode("utf-8", "replace").strip()
+        if lead:
+            lead_step = min(item[0] for item in parsed) - 1
+            out.append(
+                (
+                    lead_step,
+                    chunk_index,
+                    role_rank,
+                    Event(
+                        kind,
+                        lead,
+                        ref=SourceRef(part_id=f"fts:{chunk_index}:{tag}:head"),
+                        ts=ts,
+                    ),
+                )
+            )
+
+    for idx, (step_idx, raw_start, _orig_idx) in enumerate(parsed):
+        if raw_start >= total_len:
             continue
-        seg = raw_bytes[start : max(start, min(end, total_len))].decode(
-            "utf-8", "replace"
-        ).strip()
+        start = _snap_utf8_boundary(raw_bytes, raw_start)
+        raw_end = parsed[idx + 1][1] if idx + 1 < len(parsed) else total_len
+        end = _snap_utf8_boundary(raw_bytes, raw_end)
+        if end <= start:
+            continue
+        seg = raw_bytes[start:end].decode("utf-8", "replace").strip()
         if not seg:
             continue
+        count = seen_steps.get(step_idx, 0) + 1
+        seen_steps[step_idx] = count
+        part_id = (
+            f"fts:{chunk_index}:{tag}:{step_idx}"
+            if count == 1
+            else f"fts:{chunk_index}:{tag}:{step_idx}:{count}"
+        )
         out.append(
             (
                 step_idx,
@@ -541,10 +747,8 @@ def _slice_fts_steps(
                 Event(
                     kind,
                     seg,
-                    ref=SourceRef(
-                        step=str(step_idx),
-                        part_id=f"fts:{chunk_index}:{tag}:{step_idx}",
-                    ),
+                    ref=SourceRef(step=str(step_idx), part_id=part_id),
+                    ts=ts,
                 ),
             )
         )
@@ -554,24 +758,61 @@ def _slice_fts_steps(
 def _iter_fts_events(db: Path, session_id: str | None) -> list[Event]:
     if not session_id:
         raise ValueError("解析 Antigravity SQLite 历史索引需要提供 session_id")
-    con = _open_ro(db)
     try:
+        con = _open_ro(db)
+    except sqlite3.Error:
+        return []
+    try:
+        fts_cols = _table_columns(con, "conversations_fts")
+        if not {
+            "conversation_id",
+            "chunk_index",
+            "user_step_byte_offsets",
+            "agent_step_byte_offsets",
+            "user_body",
+            "agent_body",
+        }.issubset(fts_cols):
+            return []
+        ts_expr = (
+            "COALESCE(NULLIF(last_step_created_at, ''), last_modified_time)"
+            if {"last_step_created_at", "last_modified_time"}.issubset(fts_cols)
+            else (
+                "last_step_created_at"
+                if "last_step_created_at" in fts_cols
+                else (
+                    "last_modified_time" if "last_modified_time" in fts_cols else "''"
+                )
+            )
+        )
         rows = con.execute(
-            "SELECT chunk_index, user_step_byte_offsets, agent_step_byte_offsets, "
-            "user_body, agent_body "
-            "FROM conversations_fts "
-            "WHERE conversation_id = ? AND chunk_index >= 0 "
-            "ORDER BY chunk_index ASC",
+            f"SELECT chunk_index, user_step_byte_offsets, agent_step_byte_offsets, "
+            f"user_body, agent_body, {ts_expr} "
+            f"FROM conversations_fts "
+            f"WHERE conversation_id = ? AND chunk_index >= 0 "
+            f"ORDER BY chunk_index ASC",
             (session_id,),
         ).fetchall()
+    except sqlite3.Error:
+        return []
     finally:
         con.close()
 
     ordered: list[tuple[int, int, int, Event]] = []
-    for chunk_index, u_off, a_off, u_body, a_body in rows:
+    for chunk_index, u_off, a_off, u_body, a_body, chunk_ts in rows:
         cidx = int(chunk_index)
-        ordered.extend(_slice_fts_steps(str(u_body or ""), u_off, cidx, "user"))
-        ordered.extend(_slice_fts_steps(str(a_body or ""), a_off, cidx, "assistant"))
+        ts = _clean_ts(str(chunk_ts or ""))
+        u_str = (
+            u_body.decode("utf-8", "replace")
+            if isinstance(u_body, (bytes, bytearray))
+            else str(u_body or "")
+        )
+        a_str = (
+            a_body.decode("utf-8", "replace")
+            if isinstance(a_body, (bytes, bytearray))
+            else str(a_body or "")
+        )
+        ordered.extend(_slice_fts_steps(u_str, u_off, cidx, "user", ts=ts))
+        ordered.extend(_slice_fts_steps(a_str, a_off, cidx, "assistant", ts=ts))
 
     ordered.sort(key=lambda item: (item[0], item[1], item[2]))
     events = [
@@ -605,17 +846,29 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     )
                 )
                 continue
-            t = d.get("type", "?")
+            if not isinstance(d, dict):
+                events.append(
+                    Event(
+                        "meta",
+                        f"（非对象 JSON 行：{line[:80]}…）",
+                        ref=SourceRef(line=line_no),
+                    )
+                )
+                continue
+            t = d.get("type") or "?"
             ref = SourceRef(
                 line=line_no,
                 step=str(d.get("step_index", ""))
                 if d.get("step_index") is not None
                 else "",
             )
-            ts = d.get("created_at", "")
+            raw_ts = d.get("created_at")
+            ts = raw_ts if isinstance(raw_ts, str) else ""
+            raw_content = d.get("content")
+            content_str = raw_content if isinstance(raw_content, str) else ""
             if t == "USER_INPUT":
                 events.append(
-                    Event("user", _clean_user_input(d.get("content", "")), ref=ref, ts=ts)
+                    Event("user", _clean_user_input(content_str), ref=ref, ts=ts)
                 )
             elif t == "PLANNER_RESPONSE":
                 if d.get("thinking"):
@@ -626,11 +879,16 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                     events.append(
                         Event("assistant", str(d["content"]), ref=ref, ts=ts)
                     )
-                for tc in d.get("tool_calls") or []:
+                tool_calls = d.get("tool_calls")
+                for tc in tool_calls if isinstance(tool_calls, list) else []:
+                    if not isinstance(tc, dict):
+                        continue
+                    raw_name = tc.get("name")
+                    tool_name = raw_name if isinstance(raw_name, str) and raw_name else "?"
                     events.append(
                         Event(
                             "tool_call",
-                            tool=tc.get("name", "?"),
+                            tool=tool_name,
                             args=json.dumps(tc.get("args", {}), ensure_ascii=False),
                             ref=ref,
                             ts=ts,
@@ -640,7 +898,7 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                 events.append(
                     Event(
                         "tool_result",
-                        _clean_tool_result(d.get("content", "")),
+                        _clean_tool_result(content_str),
                         ref=ref,
                         ts=ts,
                     )
@@ -649,7 +907,7 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
                 events.append(
                     Event(
                         "meta",
-                        "CHECKPOINT 截断摘要：\n" + d.get("content", ""),
+                        "CHECKPOINT 截断摘要：\n" + content_str,
                         ref=ref,
                         ts=ts,
                     )

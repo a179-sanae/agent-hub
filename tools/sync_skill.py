@@ -8,7 +8,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from agent_hub.sync_skill import main  # noqa: E402
+from agent_hub.sync_skill import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

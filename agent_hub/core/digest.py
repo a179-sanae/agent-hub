@@ -1,35 +1,43 @@
 """归一化事件流到安全、可复核的 Markdown digest。"""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import urllib.parse
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Iterable
 
 from . import redact
 from .events import Event, ref_text
 
-
 _TICK = chr(96)
 _EXTENSIONS = (
-    "jsonl|json|yaml|yml|toml|md|py|pyi|ts|tsx|js|jsx|txt|log|sh|bat|cmd|ps1|"
-    "sql|html|css|pdf|png|jpg|jpeg|svg|csv|xlsx|docx|h|c|cpp|rs|go|java|rb|php|ini|cfg|ml"
+    "jsonl|json|ndjson|yaml|yml|toml|md|py|pyi|ts|tsx|js|jsx|mjs|cjs|mts|cts|"
+    "txt|log|sh|bat|cmd|ps1|sql|html|css|pdf|png|jpg|jpeg|svg|csv|tsv|xlsx|"
+    "docx|h|c|cpp|rs|go|java|kt|swift|cs|rb|php|lua|zig|vue|svelte|proto|"
+    "ini|cfg|conf|env|lock|xml|tf|hcl|db|sqlite|zst|zstd|ml"
+)
+_KNOWN_BASENAME_RE_PART = (
+    r"Dockerfile|Makefile|Gemfile|Procfile|"
+    r"\.dockerignore|\.editorconfig|\.gitattributes|\.gitignore|"
+    r"\.env(?:\.[A-Za-z0-9_.-]+)?"
 )
 
 # 无空格路径；带空格路径由 _QUOTED_PATH_RE 或结构化工具参数处理。
 _PATH_RE = re.compile(
     rf"(?<![\w.():/\-])(?:"
     rf"[A-Za-z]:(?:[\\/][^\\/\s\"'\x60|<>,;)\[\]]*)+|"
-    rf"/[A-Za-z]/[^\s\"'\x60|<>,;)(\[\]\\]+|"
+    rf"/(?:[^\s\"'\x60|<>,;)(\[\]\\]+/)+[^\s\"'\x60|<>,;)(\[\]\\]+|"
+    rf"(?:[^\s\"'\x60|<>,;)(\[\]\\]+[\\/])?(?:{_KNOWN_BASENAME_RE_PART})(?![A-Za-z0-9_./\\\-])|"
     rf"[^\s\"'\x60|<>,;)(\[\]\\]+\.(?:{_EXTENSIONS})(?![A-Za-z0-9_./\\\-])"
     rf")",
     re.IGNORECASE,
 )
 _QUOTED_PATH_RE = re.compile(
     rf"(?P<q>[\"'])(?P<path>(?:[A-Za-z]:[\\/]|/[A-Za-z]/|\.?\.?[\\/])"
-    rf"[^\"'\r\n]+?\.(?:{_EXTENSIONS}))(?P=q)",
+    rf"[^\"'\r\n]+?(?:\.(?:{_EXTENSIONS})|[\\/](?:{_KNOWN_BASENAME_RE_PART})))(?P=q)",
     re.IGNORECASE,
 )
 _FILE_URL_RE = re.compile(r"file://[^\s\"'\x60|<>;,\)\]]+", re.IGNORECASE)
@@ -50,7 +58,10 @@ def _normalize_path(path: str) -> str:
     """统一 file URL、盘符与斜杠，仅用于展示和去重。"""
 
     path = path.strip().strip("\"'")
-    if path.lower().startswith("file://"):
+    lowered = path.lower()
+    if lowered.startswith("file://localhost/"):
+        path = urllib.parse.unquote(path[len("file://localhost") :])
+    elif lowered.startswith("file://"):
         path = urllib.parse.unquote(path[7:])
     path = path.replace("\\", "/")
     match = re.match(r"^/([A-Za-z]:/.*)$", path)
@@ -60,6 +71,7 @@ def _normalize_path(path: str) -> str:
     while path.startswith("./"):
         path = path[2:]
     path = path.rstrip(".,;:)\"'/" + _TICK)
+    path = re.sub(r"#L\d+(?:-L?\d+)?$", "", path, flags=re.IGNORECASE)
     return re.sub(r"(\.[A-Za-z0-9]{1,10}):\d+(?::\d+)?$", r"\1", path)
 
 
@@ -76,9 +88,7 @@ def _is_plausible_file(path: str) -> bool:
         return False
     if re.fullmatch(r"\d{1,4}\.\w{1,10}", base):
         return False
-    if "%" in base and len(base) < 15:
-        return False
-    return True
+    return not ("%" in base and len(base) < 15)
 
 
 def _is_junk_path(path: str) -> bool:
@@ -140,8 +150,9 @@ _READ_TOOL_RE = re.compile(
 )
 _SHELL_TOOL_RE = re.compile(r"(?i)(bash|exec|shell|command|terminal|pwsh|powershell)")
 _SHELL_WRITE_RE = re.compile(
-    r"(?i)(?:^|[;&|]\s*|\s)(?:set-content|add-content|out-file|copy-item|move-item|"
-    r"remove-item|new-item|rm|mv|cp|touch|sed\s+-i|git\s+apply)\b|(?<![<=\-])>{1,2}(?![>=])"
+    r"(?:^|[;&|]\s*|\s)(?:set-content|add-content|out-file|copy-item|move-item|"
+    r"remove-item|new-item|rm|mv|cp|touch|tee|sed\s+-i|git\s+apply)\b|(?<![<=\-])>{1,2}(?![>=])",
+    re.IGNORECASE,
 )
 _PATH_KEYS = {
     "path",
@@ -176,21 +187,26 @@ def _classify(tool: str, args: str = "") -> str:
 
 
 def _command_path_action(command: str, raw_path: str) -> str:
-    """Shell 命令可能同时读输入、写输出；按路径局部上下文分类。"""
-
-    position = command.find(raw_path)
-    if position < 0:
+    """Shell 命令可能同时读输入、写输出；扫描全部出现位置，edit 优先于 read。"""
+    if not raw_path:
         return "read"
-    prefix = command[max(0, position - 120) : position]
-    segment = re.split(r"[;&|]", prefix)[-1]
-    if _SHELL_TARGET_RE.search(prefix):
-        return "edit"
-    if re.search(
-        r"(?i)\b(?:set-content|add-content|out-file|remove-item|move-item|"
-        r"copy-item|new-item|rm|mv|cp|touch|sed\s+-i|git\s+apply)\b",
-        segment,
-    ):
-        return "edit"
+    start = 0
+    while True:
+        position = command.find(raw_path, start)
+        if position < 0:
+            break
+        prefix = command[max(0, position - 120) : position]
+        segment = re.split(r"[;&|]", prefix)[-1]
+        if _SHELL_TARGET_RE.search(prefix):
+            return "edit"
+        if re.search(
+            r"\b(?:set-content|add-content|out-file|remove-item|move-item|"
+            r"copy-item|new-item|rm|mv|cp|touch|tee|sed\s+-i)\b",
+            segment,
+            re.IGNORECASE,
+        ):
+            return "edit"
+        start = position + len(raw_path)
     return "read"
 
 
@@ -258,10 +274,8 @@ def extract_file_refs(events: list[Event], *, include_reasoning: bool = False) -
                 add(path, action, high_conf, source)
 
             parsed = None
-            try:
+            with contextlib.suppress(json.JSONDecodeError, TypeError):
                 parsed = json.loads(event.args)
-            except (json.JSONDecodeError, TypeError):
-                pass
             structured = False
             if parsed is not None:
                 for key, value in _walk_json_strings(parsed):
@@ -288,34 +302,46 @@ def extract_file_refs(events: list[Event], *, include_reasoning: bool = False) -
             if not patch_paths and not structured:
                 for path in _scan_paths(event.args or ""):
                     add(path, action, medium_conf, source)
-        elif event.kind in {"user", "assistant", "meta"}:
-            for path in _scan_paths(event.text or ""):
-                add(path, "mention", "low", source)
-        elif event.kind == "thinking" and include_reasoning:
+        elif event.kind in {"user", "assistant", "meta"} or (
+            event.kind == "thinking" and include_reasoning
+        ):
             for path in _scan_paths(event.text or ""):
                 add(path, "mention", "low", source)
         # tool_result 常包含 rg/构建的海量路径，不能据此声称文件被触碰。
 
     refs = list(best.values())
     if len(refs) > 1:
-        long_paths = [ref.path.casefold() for ref in refs if "/" in ref.path]
-        long_basenames = {p.rsplit("/", 1)[-1] for p in long_paths}
-        refs = [
-            ref
-            for ref in refs
-            if (
-                "/" not in ref.path
-                and ref.path.casefold() not in long_basenames
-            )
-            or (
-                "/" in ref.path
-                and not any(
-                    lp != ref.path.casefold()
-                    and lp.endswith("/" + ref.path.casefold())
-                    for lp in long_paths
-                )
-            )
-        ]
+        def _ref_rank(ref: FileRef) -> tuple[int, int]:
+            return (_ACTION_RANK[ref.action], _CONFIDENCE_RANK[ref.confidence])
+
+        by_key = {ref.path.casefold(): ref for ref in refs}
+        long_keys = [key for key, ref in by_key.items() if "/" in ref.path]
+        drop_keys: set[str] = set()
+        for key, ref in list(by_key.items()):
+            if "/" not in ref.path:
+                matches = [
+                    lk for lk in long_keys if lk.rsplit("/", 1)[-1] == key
+                ]
+            else:
+                matches = [
+                    lk for lk in long_keys if lk != key and lk.endswith("/" + key)
+                ]
+            if not matches:
+                continue
+            if len(matches) == 1:
+                target_key = matches[0]
+                target = by_key[target_key]
+                if _ref_rank(ref) < _ref_rank(target):
+                    by_key[target_key] = FileRef(
+                        path=target.path,
+                        action=ref.action,
+                        confidence=ref.confidence,
+                        source_ref=ref.source_ref,
+                    )
+                drop_keys.add(key)
+            elif ref.action == "mention":
+                drop_keys.add(key)
+        refs = [ref for key, ref in by_key.items() if key not in drop_keys]
     refs.sort(
         key=lambda ref: (
             _ACTION_RANK[ref.action],
@@ -423,7 +449,7 @@ def build_digest(
                 ref=event.ref,
                 ts=event.ts,
                 status=event.status,
-                error=event.error,
+                error=redact.redact(event.error),
             )
             for event in events
         ]
@@ -651,7 +677,7 @@ def build_digest(
             ", ".join(f"{kind}={count}" for kind, count in distribution.items()),
         )
     )
-    output.append("- 使用 hub.py source [agent] <session> <ref> 按 ref 复核。")
+    output.append("- 使用 ahub source [agent] <session> <ref> 按 ref 复核。")
     if not unsafe_raw:
         output.append(f"- 默认脱敏已命中 {redact.last_hits()} 处；--full 不取消脱敏。")
     output.append("")

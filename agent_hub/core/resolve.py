@@ -3,25 +3,47 @@
 id 口径约定（三处统一）：
 - list 显示「唯一最短前缀」（≥8 位），照抄即可唯一定位；同 session_id 的
   续传文件（Codex resume/fork 每次产生一个新 rollout 文件）先按最新去重；
-- resolve 先按前缀匹配（含精确命中），无命中再按**尾部**匹配——
+- resolve 先按精确 ID 匹配，再按前缀匹配，无命中再按**尾部**匹配——
   digest 文件名存的是 session_id 的尾 8 位，尾部回退保证按文件名可回查；
-- 命中先按 session_id 去重：只剩一个 id 时直接取 mtime 最新的文件（resume
-  链的最新文件即该线程当前状态），不会因同 ID 多文件而误报歧义；
+- 命中先按 session_id 去重：只剩一个 id 时优先保留活跃目录、较新 updated_at
+  或 mtime 最新的文件，不会因同 ID 多文件而误报歧义；
 - 歧义报错列出各候选 id 的唯一前缀，直接可复制重试。
 """
 from __future__ import annotations
 
+from datetime import datetime
+
+
+def _lcp_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
 
 def unique_prefixes(session_ids: list[str], min_len: int = 8) -> list[str]:
-    """每个 id 的唯一最短前缀（≥min_len；同库内不与其他 id 前缀相撞）。"""
-    out: list[str] = []
-    for i, sid in enumerate(session_ids):
-        n = min_len
-        while n < len(sid) and any(
-            other.startswith(sid[:n]) for j, other in enumerate(session_ids) if j != i
-        ):
-            n += 1
-        out.append(sid[:n])
+    """每个 id 的唯一最短前缀（≥min_len；同库内不与其他 id 前缀相撞），O(N log N)。"""
+    n_ids = len(session_ids)
+    if n_ids == 0:
+        return []
+    if n_ids == 1:
+        sid = session_ids[0]
+        return [sid[: min(len(sid), min_len)]]
+
+    indexed = sorted(enumerate(session_ids), key=lambda pair: pair[1])
+    out = [""] * n_ids
+    for pos, (orig_idx, sid) in enumerate(indexed):
+        need = min_len
+        if pos > 0:
+            prev_sid = indexed[pos - 1][1]
+            lcp = _lcp_len(sid, prev_sid)
+            need = max(need, len(sid) if lcp == len(sid) else lcp + 1)
+        if pos + 1 < n_ids:
+            next_sid = indexed[pos + 1][1]
+            lcp = _lcp_len(sid, next_sid)
+            need = max(need, len(sid) if lcp == len(sid) else lcp + 1)
+        out[orig_idx] = sid[: min(len(sid), need)]
     return out
 
 
@@ -32,21 +54,42 @@ def _mtime(session) -> float:
         return 0.0
 
 
+def _updated_ts(session) -> float:
+    raw = getattr(session, "updated_at", "") or ""
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return 0.0
+
+
+def _session_priority(session) -> tuple[int, float, float]:
+    """活跃目录优先于 archived_sessions，其后按 updated_at → mtime 比较。"""
+    parts = getattr(session.path, "parts", ())
+    is_active = 0 if any(part.lower() == "archived_sessions" for part in parts) else 1
+    return (is_active, _updated_ts(session), _mtime(session))
+
+
 def dedupe_by_id(sessions: list) -> tuple[list, int]:
-    """按 session_id 去重，保留 mtime 最新的会话文件。
+    """按 session_id 去重，优先保留活跃目录且 updated_at / mtime 最新的会话文件。
 
     返回 (去重后的列表[保持首次出现顺序], 被合并的重复文件数)。
-    mtime 相同（如测试用的假路径）时保留先出现的。
+    优先级相同时保留先出现的。
     """
     newest: dict[str, object] = {}
+    newest_rank: dict[str, tuple[int, float, float]] = {}
     order: list[str] = []
     for session in sessions:
         sid = session.session_id
+        rank = _session_priority(session)
         if sid not in newest:
             newest[sid] = session
+            newest_rank[sid] = rank
             order.append(sid)
-        elif _mtime(session) > _mtime(newest[sid]):
+        elif rank > newest_rank[sid]:
             newest[sid] = session
+            newest_rank[sid] = rank
     return [newest[sid] for sid in order], len(sessions) - len(order)
 
 
@@ -68,6 +111,9 @@ def resolve_session(sessions: list, agent: str, prefix: str):
         prefix = prefix.removeprefix("codex://threads/").rstrip("/")
     if not prefix:
         raise ValueError(f"{agent}: 会话前缀为空")
+    exact_hits = [s for s in sessions if s.session_id == prefix]
+    if exact_hits:
+        return _pick_unique(exact_hits, agent, f"精确 ID {prefix!r}")
     hits = [s for s in sessions if s.session_id.startswith(prefix)]
     if hits:
         return _pick_unique(hits, agent, f"前缀 {prefix!r}")

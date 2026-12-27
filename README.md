@@ -28,10 +28,10 @@ Requires Python 3.10+. The core uses only the Python standard library; reading `
 
 ```bash
 # Install with uv (recommended)
-uv tool install "git+https://github.com/a179-sanae/agent-hub.git[zstd]"
+uv tool install "agent-hub[zstd] @ git+https://github.com/a179-sanae/agent-hub.git"
 
 # Or install with pip
-pip install "git+https://github.com/a179-sanae/agent-hub.git[zstd]"
+pip install "agent-hub[zstd] @ git+https://github.com/a179-sanae/agent-hub.git"
 
 # Or editable install from a local clone
 git clone https://github.com/a179-sanae/agent-hub.git
@@ -87,18 +87,18 @@ ahub source 01a06eed "line=42"
 
 | Command | What it does |
 | :--- | :--- |
-| `list [agent]` | List sessions ordered by last activity. Supports `--query`, `--cwd`, `--since`, `--until`, `--all`, `--compact`, `--max-chars`, `--max-tokens`, `--json`. |
-| `grep query [agent]` | Parallel event-level content search (`--text-only`, `--role`, `--and`, `--or`, `-e/--regex`, `--exclude`, `--compact`, `--max-tokens`, `--no-prefilter`, `--json`). |
-| `show [agent] id` | Print a redacted takeover view to stdout (auto-resolves agent if omitted). `--with-tools` expands every tool call/result; `--full` removes truncation. |
-| `digest [agent] id` | Write a digest markdown file into `digests/`. |
-| `files [agent] id` | List files referenced in the session (`--actions` adds `edit`/`read`/`mention` and confidence). |
-| `source [agent] id ref` | Look up normalized source events by exact ref (`line=N` for JSONL, `part=<id>` for SQLite/FTS). |
-| `handoff [agent] id` | Generate a draft handoff in `handoff/drafts/` with an embedded SHA256-pinned digest. Refuses to overwrite unless `--force` is passed. |
-| `verify path` | Verify embedded digest SHA256, redaction safety, and that every `session:` ref resolves to the pinned source file. |
+| `list [agent]` | List sessions ordered by last activity. Supports `-n/--limit`, `--query`, `--cwd`, `--since`, `--until`, `--all`, `--compact`, `--max-chars`, `--max-tokens`, `--json`, `--unsafe-raw`. |
+| `grep query [agent]` | Parallel event-level content search. Supports `--text-only`, `--role`, `--and`, `--or`, `-e/--regex`, `--exclude`, `-n/--limit`, `--max-hits`, `--context`, `--cwd`, `--since`, `--until`, `--all`, `--include-reasoning`, `--no-prefilter`, `--compact`, `--max-chars`, `--max-tokens`, `--json`, `--unsafe-raw`. |
+| `show [agent] id` | Print a redacted takeover view to stdout (auto-resolves agent if omitted). Supports `--with-tools`, `--compact`, `--full`, `--include-reasoning`, `--unsafe-raw`, `--max-chars`, `--max-tokens`. |
+| `digest [agent] id` | Write a digest markdown file into `digests/`. Supports `--full`, `--include-reasoning`, `--unsafe-raw`. |
+| `files [agent] id` | List files referenced in the session (`--actions` adds `edit`/`read`/`mention` and confidence). Supports `--include-reasoning`, `--unsafe-raw`, `--json`. |
+| `source [agent] id ref...` | Look up normalized source events by exact ref (`line=N` for JSONL, `part=<id>` for SQLite/FTS). Supports `--include-reasoning`, `--unsafe-raw`, `--max-chars`, `--max-tokens`, `--json`. |
+| `handoff [agent] id` | Generate a draft handoff in `handoff/drafts/` with an embedded SHA256-pinned digest. Supports `-o/--out`, `--goal`, `--force` (required to overwrite), `--full`, `--include-reasoning`. |
+| `verify path` | Verify embedded digest SHA256, redaction safety, and that every `session:` ref resolves to the pinned source file. Supports `--json`. |
 | `finalize path` | After verification passes and no pending markers (`☐` / placeholders) remain, mark as `final` and move from `handoff/drafts/` to `handoff/`. |
-| `doctor [agent] --live` | Check local data directories, parse the latest session per installed harness, verify zero `ref=?` entries, and check skill sync. |
+| `doctor [agent]` | Check local data directories and skill sync. Add `--live` to parse the latest session per installed harness and verify zero `ref=?` entries; supports `--json`. |
 
-When installed as a package outside a git checkout, generated `digests/` and `handoff/` files are written under `~/.agent-hub` (override with `AGENT_HUB_HOME`). Inside a source checkout, they are written to the repo's `digests/` and `handoff/` directories.
+Pass `--version` to print the installed `agent-hub` version. When installed as a package outside a git checkout, generated `digests/` and `handoff/` files are written under `~/.agent-hub` (override with `AGENT_HUB_HOME`). Inside a source checkout, they are written to the repo's `digests/` and `handoff/` directories.
 
 ## Safety Defaults
 

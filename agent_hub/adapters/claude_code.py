@@ -8,6 +8,8 @@
               message.model → 模型名；entry.cwd → 工作目录
   attachment / queue-operation / file-history-* / last-prompt → meta 简述
 """
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
@@ -30,28 +32,46 @@ def _scan_head(p: Path, limit: int = 262144) -> tuple[str, str, str, str]:
             d = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not date and d.get("timestamp"):
-            date = d["timestamp"][:10]
-        if not cwd and d.get("cwd"):
-            cwd = d["cwd"]
+        if not isinstance(d, dict):
+            continue
+        raw_ts = d.get("timestamp")
+        if not date and isinstance(raw_ts, str) and raw_ts:
+            date = raw_ts[:10]
+        raw_cwd = d.get("cwd")
+        if not cwd and isinstance(raw_cwd, str) and raw_cwd:
+            cwd = raw_cwd
         t = d.get("type")
+        msg = d.get("message")
+        msg_dict = msg if isinstance(msg, dict) else {}
         if t == "user" and not title:
-            content = d.get("message", {}).get("content")
+            content = msg_dict.get("content")
             if isinstance(content, str):
                 if content.strip():
                     title = content.strip().replace("\n", " ")[:80]
-            else:
-                for b in content or []:
-                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+            elif isinstance(content, list):
+                for b in content:
+                    if (
+                        isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and isinstance(b.get("text"), str)
+                        and b["text"].strip()
+                    ):
                         title = b["text"].strip().replace("\n", " ")[:80]
                         break
         if t == "assistant" and not model:
-            m = d.get("message", {}).get("model")
-            if m:
+            m = msg_dict.get("model")
+            if isinstance(m, str) and m:
                 model = m
         if title and model:
             break
     return date, title, model, cwd
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def find_sessions(data_dir: Path) -> list[SessionInfo]:
@@ -63,19 +83,23 @@ def find_sessions(data_dir: Path) -> list[SessionInfo]:
         *((p, False) for p in data_dir.glob("*/*.jsonl")),
         *((p, True) for p in data_dir.glob("*/*/subagents/*.jsonl")),
     ]:
+        if not p.is_file():
+            continue
         sid = p.stem
         date, title, model, cwd = _scan_head(p)
-        out.append(SessionInfo(
-            session_id=sid,
-            path=p,
-            date=date,
-            title=title,
-            model=model or None,
-            cwd=cwd,
-            updated_at=mtime_iso(p),
-            is_subagent=is_sub,
-        ))
-    out.sort(key=lambda s: s.path.stat().st_mtime, reverse=True)
+        out.append(
+            SessionInfo(
+                session_id=sid,
+                path=p,
+                date=date,
+                title=title,
+                model=model or None,
+                cwd=cwd,
+                updated_at=mtime_iso(p),
+                is_subagent=is_sub,
+            )
+        )
+    out.sort(key=lambda s: _safe_mtime(s.path), reverse=True)
     return out
 
 
@@ -86,11 +110,13 @@ def resolve_session(data_dir: Path, prefix: str) -> SessionInfo:
 def _text_of(content) -> str:
     if isinstance(content, str):
         return content
-    parts = []
+    parts: list[str] = []
     if isinstance(content, list):
         for b in content:
-            if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
-                parts.append(b["text"])
+            if isinstance(b, dict) and b.get("type") == "text":
+                raw = b.get("text")
+                if isinstance(raw, str) and raw:
+                    parts.append(raw)
     return "\n".join(parts).strip()
 
 
@@ -104,51 +130,91 @@ def iter_events(path: Path, session_id: str | None = None) -> list[Event]:
             try:
                 d = json.loads(line)
             except json.JSONDecodeError:
-                events.append(Event(
-                    "meta",
-                    f"（无法解析的行：{line[:80]}…）",
-                    ref=SourceRef(line=line_no),
-                ))
+                events.append(
+                    Event(
+                        "meta",
+                        f"（无法解析的行：{line[:80]}…）",
+                        ref=SourceRef(line=line_no),
+                    )
+                )
                 continue
-            t = d.get("type", "?")
+            if not isinstance(d, dict):
+                events.append(
+                    Event(
+                        "meta",
+                        f"（非对象 JSON 行：{line[:80]}…）",
+                        ref=SourceRef(line=line_no),
+                    )
+                )
+                continue
+            t = d.get("type") or "?"
             event_id = str(d.get("uuid") or "")
             ref = SourceRef(line=line_no, event_id=event_id[:12])
-            ts = d.get("timestamp", "")
+            raw_ts = d.get("timestamp")
+            ts = raw_ts if isinstance(raw_ts, str) else ""
+            msg = d.get("message")
+            msg_dict = msg if isinstance(msg, dict) else {}
             if t == "user":
-                content = d.get("message", {}).get("content")
+                content = msg_dict.get("content")
                 if isinstance(content, str):
                     text = content.strip()
                     if text:
                         events.append(Event("user", text, ref=ref, ts=ts))
-                else:
-                    for b in content or []:
-                        if isinstance(b, dict):
-                            if b.get("type") == "text" and b.get("text", "").strip():
-                                events.append(Event("user", b["text"].strip(), ref=ref, ts=ts))
-                            elif b.get("type") == "tool_result":
-                                c = b.get("content")
-                                text = _text_of(c) if isinstance(c, (str, list)) else str(c or "")
-                                if text:
-                                    events.append(Event("tool_result", text, ref=ref, ts=ts))
+                elif isinstance(content, list):
+                    for b in content:
+                        if not isinstance(b, dict):
+                            continue
+                        bt = b.get("type")
+                        if bt == "text":
+                            raw_text = b.get("text")
+                            if isinstance(raw_text, str) and raw_text.strip():
+                                events.append(Event("user", raw_text.strip(), ref=ref, ts=ts))
+                        elif bt == "tool_result":
+                            c = b.get("content")
+                            text = _text_of(c) if isinstance(c, (str, list)) else str(c or "")
+                            is_err = bool(b.get("is_error"))
+                            if text or is_err:
+                                events.append(
+                                    Event(
+                                        "tool_result",
+                                        text or "（工具失败）",
+                                        ref=ref,
+                                        ts=ts,
+                                        status="error" if is_err else "",
+                                        error=(text or "tool_result is_error") if is_err else "",
+                                    )
+                                )
             elif t == "assistant":
-                content = d.get("message", {}).get("content")
+                content = msg_dict.get("content")
                 if isinstance(content, str):
                     text = content.strip()
                     if text:
                         events.append(Event("assistant", text, ref=ref, ts=ts))
-                else:
-                    for b in content or []:
+                elif isinstance(content, list):
+                    for b in content:
                         if not isinstance(b, dict):
                             continue
                         bt = b.get("type")
-                        if bt == "thinking" and b.get("thinking"):
-                            events.append(Event("thinking", b["thinking"], ref=ref, ts=ts))
+                        if bt == "thinking":
+                            thinking = b.get("thinking")
+                            if isinstance(thinking, str) and thinking:
+                                events.append(Event("thinking", thinking, ref=ref, ts=ts))
                         elif bt == "tool_use":
-                            events.append(Event(
-                                "tool_call", tool=b.get("name", "?"),
-                                args=json.dumps(b.get("input", {}), ensure_ascii=False), ref=ref, ts=ts))
-                        elif bt == "text" and b.get("text", "").strip():
-                            events.append(Event("assistant", b["text"].strip(), ref=ref, ts=ts))
+                            raw_name = b.get("name")
+                            tool_name = raw_name if isinstance(raw_name, str) and raw_name else "?"
+                            events.append(
+                                Event(
+                                    "tool_call",
+                                    tool=tool_name,
+                                    args=json.dumps(b.get("input", {}), ensure_ascii=False),
+                                    ref=ref,
+                                    ts=ts,
+                                )
+                            )
+                        elif bt == "text":
+                            raw_text = b.get("text")
+                            if isinstance(raw_text, str) and raw_text.strip():
+                                events.append(Event("assistant", raw_text.strip(), ref=ref, ts=ts))
             else:
                 brief = {k: d[k] for k in ("operation", "customType", "attachment") if k in d}
                 events.append(Event("meta", f"{t} {str(brief)[:100]}", ref=ref, ts=ts))

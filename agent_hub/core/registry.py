@@ -1,6 +1,7 @@
 """registry.json 加载与跨平台路径解析（唯一事实源）。"""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import sys
@@ -41,9 +42,14 @@ def workspace_root() -> Path:
 HUB_ROOT = workspace_root()
 
 
-def load_registry() -> dict:
+@functools.lru_cache(maxsize=1)
+def _load_registry_cached() -> dict:
     with open(PKG_ROOT / "registry.json", encoding="utf-8") as f:
         return json.load(f)
+
+
+def load_registry() -> dict:
+    return _load_registry_cached()
 
 
 def agent_keys() -> list[str]:
@@ -65,7 +71,7 @@ def agent_dir(agent: str) -> Path:
     platform_dirs = entry.get("data_dirs")
     if isinstance(platform_dirs, dict):
         plat = _platform_key()
-        if plat in platform_dirs and platform_dirs[plat]:
+        if platform_dirs.get(plat):
             return Path(platform_dirs[plat]).expanduser()
 
     return Path(entry["data_dir"]).expanduser()
